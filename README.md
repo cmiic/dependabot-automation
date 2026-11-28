@@ -28,10 +28,10 @@ By default the PR action:
 - compares each changed Dockerfile and compose file line by line on `docker` and `docker_compose`: every changed line must be an image reference (a `FROM` line or a compose `image:` key) in which only the tag and digest changed; a changed registry or repository, any other edited line, a different line count, or a reference built from a variable is manual review
 - requires every changed image reference on `docker` and `docker_compose` to be pinned to a digest (`image:tag@sha256:…`), since a tag can be moved to different content at any time
 - auto-merges `docker` and `docker_compose` updates only for image repositories listed in `trusted-images`, which is empty by default
-- never auto-merges a `docker` or `docker_compose` update that keeps the tag and changes only the digest: new content under an unchanged tag is what a re-push produces, legitimate or not. Dependabot labels the re-push of a full version tag such as `1.5.4` a semver `patch` update, which the `patch`/`minor` rule would let through, so the image check rejects it with reason `digest-only-update`. An update behind a floating tag such as `latest` gets no update type at all and is rejected before the image check runs, with reason `unsupported-update-type:unknown`
+- by default never auto-merges a `docker` or `docker_compose` update that keeps the tag and changes only the digest: new content under an unchanged tag is what a re-push produces, legitimate or not. Dependabot labels the re-push of a full version tag such as `1.5.4` a semver `patch` update, which the `patch`/`minor` rule would let through, so the image check rejects it with reason `digest-only-update`. With `digest-only-updates` set to `evidence` or `verified-rebuild`, the action compares the old and the new image and reports what it finds, and in `verified-rebuild` mode approves the update when the new image is the old one rebuilt on a newer base image; see [Digest-only image updates](#digest-only-image-updates). An update behind a floating tag such as `latest` gets no update type at all and is rejected before the image check runs, with reason `unsupported-update-type:unknown`, so it is never compared
 - upserts a bot-authored approval comment tied to the current PR head SHA
 - preserves the first evaluation timestamp for the current head SHA, so quarantine is not reset by re-runs of the action
-- carries forward the quarantine timestamp across rebases when the dependency versions are unchanged
+- carries forward the quarantine timestamp across rebases when the dependency versions are unchanged; for `docker` and `docker_compose` that includes the digests, so new content pushed under the same tag starts a new quarantine
 - when Dependabot says in the PR body that it could not apply its cooldown because the registry gave no publication date (GHCR, for example), adds `fallback-cooldown-days` before the quarantine for that PR and records the extra days in the approval comment; like the timestamp, they carry forward across rebases that leave the dependency versions unchanged
 
 The cron action:
@@ -73,6 +73,65 @@ With `approve-pull-requests: "true"`, these steps precede the merge decisions ab
 | Approval immediately triggers existing auto-merge | Count the observed merge; no further merge request | yes |
 
 Submitting approval holds the queue even if a subsequent merge is refused or the refreshed state is unknown, since approval itself can trigger auto-merge. Behind, conflicting, draft, and unknown-state PRs receive no new review.
+
+## Digest-only image updates
+
+Publishers of base images rebuild a version tag whenever the image below it gets security fixes: `node:26.13.1-trixie-slim` today is not the image it was a month ago. Dependabot proposes each rebuild as a pull request that changes nothing but a digest. A reviewer cannot tell from two hashes whether that is a rebuild or something else, and the default `manual` mode leaves it at that.
+
+`digest-only-updates: evidence` makes the action fetch both images and write a comparison into the evaluation comment. `digest-only-updates: verified-rebuild` also approves the update when every one of these holds, on every platform the image lists:
+
+| Check | What must hold |
+| --- | --- |
+| `tag-current` | The tag resolves to the new digest at the time of the evaluation. |
+| `same-platforms` | The old and the new image list the same platforms. |
+| `same-config` | The platform and the runtime config are the same: environment, entrypoint, command, user, health check, `ONBUILD` triggers, labels and every other field of `config`. Only the label `org.opencontainers.image.created` is left out. The build history and the layer ids, which every rebuild changes, are not compared; `same-content` compares the files instead. |
+| `base-declared` | Both images name their base image and its digest (`org.opencontainers.image.base.name` and `.base.digest`), the base is the same repository and tag in both (a base named without a tag fails), and that repository is in `trusted-images`. |
+| `base-genuine` | Each image starts with exactly the layers of the base it names, fetched by digest from the base image's own repository. |
+| `same-content` | Above the base, both images have the same number of layers and the same files in the same order: same path, type, mode, owner, link target, extended attributes and content. |
+
+`same-content` allows differences only on a fixed list of paths that a package manager rewrites whenever the packages below it change, and on each only as far as a rebuild changes it:
+
+| Path | What may differ |
+| --- | --- |
+| `etc/shadow`, `etc/shadow-` | The day of each account's last password change. The accounts, their order, the password hashes and the expiry rules must be the same. |
+| `etc/ld.so.cache` | The closing line that names the glibc version that wrote the file. Everything the loader reads, which file stands for which library, must be the same byte for byte. A cache without that line must be identical. |
+| anything under `var/cache/debconf/` | Directories may come and go. Files must be the same. |
+| `var/lib/dpkg/status`, `var/lib/dpkg/status-old`, `var/cache/ldconfig/aux-cache`, anything under `var/log/` | The content, as long as the entry is a directory or a regular file without execute, setuid, setgid or sticky bits and without extended attributes. |
+
+The owner and the mode of `etc/shadow`, `etc/shadow-` and `etc/ld.so.cache` must also be the same, and a layer must not add or remove one of them. A difference anywhere else fails the check, and the comment names the path. So does a hard link from any other path to a path on this list, since it is the same file, and a file on this list that lies below a symbolic link, since it is written where the link leads. A layer entry that tar readers would extract differently (a sparse file, or an entry named by more than one extended header) cannot be compared, and the update stays rejected.
+
+An approved digest-only update waits `digest-only-extra-days` longer than the quarantine. Its wait counts from the first evaluation that verified it: a pull request that was rejected for a week and verifies after a re-run starts waiting then.
+
+What the comparison does not show:
+
+- Nothing a registry serves is signed. The comparison shows that the new image is the old one on a newer base, not that the new base is sound. The base is accepted because you listed its repository in `trusted-images`, and because of the wait.
+- The content of the dpkg status file, the ldconfig auxiliary cache and the files under `var/log/` is not inspected. Nothing in the image executes or loads these files, and every path that could point the loader or a program at them has to be identical. A changed dpkg status file can still mislead a later `apt` run in an image built on top of this one, for example about which package versions are installed.
+- The source revision and the package list in the comment come from the image's own unsigned metadata. They are there for a reviewer and decide nothing.
+- The comparison is made when the pull request is evaluated. If the tag moves afterwards, the pull request is evaluated again only when Dependabot updates it, which then starts a new quarantine.
+
+What to expect:
+
+- An image whose build only unpacks a pinned release above the base passes. Docker's official `node` slim images do.
+- An image whose build compiles from source, or installs packages without pinning them, above the base does not, because those files differ from build to build. Docker's official `python` and `golang` images are examples. Such updates stay with a reviewer, with the comparison in the comment.
+- An image that does not name its base digest, or is built `FROM scratch` (`debian` itself, for example), fails `base-declared`.
+- Only Docker Hub is read. An image on another registry is reported as `registry not supported`.
+- Only images in `trusted-images` are fetched. A layer download is limited to 1 GiB, an evaluation to 2 GiB and five minutes; beyond that, or when the registry cannot be reached, the comment says the evidence is unavailable and the update stays rejected. The action never fails because of the registry.
+- The registry is read without credentials. Docker Hub limits anonymous manifest requests per IP address (100 an hour when this was written), and comparing a four-platform image takes about 20 of them. When the limit is reached the comment says so; re-run the workflow later.
+
+Before turning on `verified-rebuild`:
+
+- Run `evidence` for a while and read the comments.
+- Use `cron` at `v2.3.0` or later. An older cron does not read the extra days and merges after the quarantine alone.
+- Add the base image's repository to `trusted-images`, for example `docker.io/library/debian` for an image built on Debian.
+
+```yaml
+- uses: cmiic/dependabot-automation/merge@<sha>
+  with:
+    github-token: ${{ secrets.GITHUB_TOKEN }}
+    quarantine-days: "1"
+    trusted-images: docker.io/library/node,docker.io/library/debian
+    digest-only-updates: verified-rebuild
+```
 
 ## Wrapper Workflows
 
@@ -209,6 +268,10 @@ Shared inputs:
 - `trusted-images`: default empty
   Comma-separated image repositories whose `docker` and `docker_compose` updates may auto-merge. An entry is a repository such as `docker.io/library/debian`, or a prefix such as `ghcr.io/my-org/*` that covers every repository below it; `*` trusts all images. Names are compared the way Docker reads them, so `debian`, `docker.io/debian` and `index.docker.io/library/debian` are the same repository. An entry with a tag, a digest or a `*` anywhere else rejects every image update with reason `invalid-trusted-images`.
   Behaviour change: before this input existed, `docker` updates auto-merged on file names alone. With the empty default, no image update auto-merges until you list the repositories you trust; a wrapper that follows the moving `v2` tag picks this up with the release that introduces it. Leave out images you want to review by hand, for example ones whose upstream build pipes a downloaded script into a shell.
+- `digest-only-updates`: default `manual`
+  What to do with a `docker` or `docker_compose` update that keeps the tag and changes only the digest. `manual` rejects it with reason `digest-only-update` and contacts no registry. `evidence` rejects it the same way and adds a comparison of the old and the new image to the evaluation comment. `verified-rebuild` approves it when the comparison shows a rebuild on a newer base image, with `dependency-file-status` `verified-rebuild`, and otherwise rejects it with the comparison. Any other value fails the run. See [Digest-only image updates](#digest-only-image-updates).
+- `digest-only-extra-days`: default `2`
+  Days added before the quarantine for an update approved in `verified-rebuild` mode. Like the fallback cooldown, the approval comment records them and `cron` reads them from there, so the wait holds whatever `quarantine-days` the two actions are given.
 - `skip-commit-verification`: default `false`
   Setting this to `true` weakens the branch-tampering defense and should be treated as an explicit trust decision.
   Warning: Setting `skip-commit-verification: true` allows tampered PRs to be merged if an attacker hides malicious code inside expected files (e.g., modifying `package.json` scripts or adding malicious steps to `.github/workflows/*.yml`).
@@ -230,7 +293,7 @@ Shared inputs:
 - `package-ecosystem`
 - `update-type`
 - `age-days`
-- `cooldown-days` (days added before the quarantine because Dependabot could not apply its cooldown; `0` when it did)
+- `cooldown-days` (days added before the quarantine: for a cooldown Dependabot could not apply, for a digest-only update approved as a verified rebuild, or both; `0` otherwise)
 - `dependency-file-status`
 - `lockfile-status` (legacy alias for `dependency-file-status`)
 
@@ -248,7 +311,8 @@ Shared inputs:
 - Cron requires the latest machine-written approval comment from `github-actions[bot]` to say `approved` for the current PR head SHA.
 - The quarantine timer is anchored to the first evaluation timestamp for the dependency versions being updated, not the PR creation time. Rebases that do not change the dependency versions preserve the original timer.
 - Wrapper workflows own triggers and permissions; this repository owns the evaluation and merge behavior.
-- Upgrade `merge` and `cron` together. The cron reads the cooldown days the merge action records in the approval comment; a cron older than the merge action ignores them and would merge after the quarantine alone.
+- Upgrade `merge` and `cron` together. The cron reads the days the merge action records in the approval comment, for a missed cooldown and for a digest-only update; a cron before `v2.3.0` ignores them and would merge after the quarantine alone.
+- The key that carries a quarantine across a rebase includes image digests since the release that introduced `digest-only-updates`. An image pull request approved by an earlier release starts its quarantine again at its next rebase; a re-run on the same commit keeps it.
 - The action runtime is shipped as committed ESM bundles under `dist/`; consuming repositories do not need to provide `package.json` or `package-lock.json` for this action to bootstrap.
 - On GitHub.com, pull request comment reads and writes used by this action work with the `pull-requests` permission, so separate `issues:*` scopes are not required for these wrapper workflows.
 - On GitHub.com, the `merge` wrapper needs `contents: read` to inspect the checked-out PR head and fetch the base SHA for policy checks.

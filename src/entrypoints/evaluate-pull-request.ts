@@ -9,13 +9,16 @@ import {
   buildDependencyKey,
   hasUnappliedCooldownNotice,
   parseApprovalComment,
+  parseDigestOnlyExtraDays,
   parseFallbackCooldownDays,
   requiredApprovalAgeDays,
   resolveApprovalCheckedAt,
   resolveApprovalCooldownDays
 } from '../lib/approval-signal.ts'
-import { checkChangedImageReferences, formatImageReference } from '../lib/docker-images.ts'
+import { checkChangedImageReferences, formatImageReference, imageDigestKeys } from '../lib/docker-images.ts'
 import { GitHubClient, calculateAgeDays, parseCsvList } from '../lib/github.ts'
+import { evaluateDigestOnlyUpdates, parseDigestOnlyMode, summarizeEvidence } from '../lib/image-rebuild.ts'
+import { RegistryReader } from '../lib/image-registry.ts'
 import { checkChangedLockfiles } from '../lib/lockfiles.ts'
 import { checkChangedPipRequirements, classifyChangedPipFiles } from '../lib/pip-requirements.ts'
 import { extractActionOwners, findUnexpectedFiles, listChangedFiles } from '../lib/pr-changes.ts'
@@ -92,10 +95,12 @@ if (pullRequest.user?.login !== 'dependabot[bot]') {
 const token = process.env.GITHUB_TOKEN
 const quarantineDays = Number.parseInt(process.env.QUARANTINE_DAYS ?? '3', 10)
 const fallbackCooldownDays = parseFallbackCooldownDays(process.env.FALLBACK_COOLDOWN_DAYS)
+const digestOnlyMode = parseDigestOnlyMode(process.env.DIGEST_ONLY_UPDATES)
+const digestOnlyExtraDays = parseDigestOnlyExtraDays(process.env.DIGEST_ONLY_EXTRA_DAYS)
 const allowedEcosystems = new Set(parseCsvList(process.env.ALLOWED_ECOSYSTEMS))
 const packageEcosystem = process.env.METADATA_PACKAGE_ECOSYSTEM ?? ''
 const updateType = process.env.METADATA_UPDATE_TYPE ?? ''
-const dependencyKey = buildDependencyKey(process.env.METADATA_UPDATED_DEPENDENCIES_JSON)
+let dependencyKey = buildDependencyKey(process.env.METADATA_UPDATED_DEPENDENCIES_JSON)
 
 outputs['package-ecosystem'] = packageEcosystem
 outputs['update-type'] = updateType
@@ -108,6 +113,8 @@ let candidate = true
 let reason = 'eligible'
 let pipFileClassification: ReturnType<typeof classifyChangedPipFiles> | null = null
 let changedFiles: string[] = []
+let verifiedRebuild = false
+let approvalDetails: string[] = []
 
 if (!allowedEcosystems.has(packageEcosystem)) {
   candidate = false
@@ -187,64 +194,91 @@ if (candidate && packageEcosystem === 'github_actions') {
 if (candidate && (packageEcosystem === 'docker' || packageEcosystem === 'docker_compose')) {
   console.log('  Checking changed image references...')
 
+  const trustedImages = parseCsvList(process.env.TRUSTED_IMAGES)
   const imageResult = checkChangedImageReferences({
     baseSha: pullRequest.base.sha,
     changedFiles,
-    trustedImages: parseCsvList(process.env.TRUSTED_IMAGES)
+    trustedImages
   })
+  let imageStatus = imageResult.status
 
-  setDependencyFileStatus(imageResult.status)
+  // The key Dependabot's metadata gives names the tag only. With the digests
+  // added, new content under the same tag is a new update with its own wait.
+  dependencyKey = buildDependencyKey(process.env.METADATA_UPDATED_DEPENDENCIES_JSON, imageDigestKeys(imageResult.changes))
 
   for (const change of imageResult.changes) {
     console.log(`  ${change.file}:${change.line}: ${formatImageReference(change.from)} -> ${formatImageReference(change.to)}`)
   }
 
-  if (imageResult.status === 'error') {
+  if (imageStatus === 'digest-only-update' && digestOnlyMode !== 'manual') {
+    console.log('  Comparing digest-only updates with the content they replace...')
+
+    const outcome = await evaluateDigestOnlyUpdates({
+      imageResult,
+      mode: digestOnlyMode,
+      trustedImages,
+      registry: new RegistryReader()
+    })
+
+    imageStatus = outcome.status
+    verifiedRebuild = outcome.verifiedRebuild
+    approvalDetails = outcome.details
+
+    for (const line of summarizeEvidence(outcome.evidence)) {
+      console.log(`    ${line}`)
+    }
+  }
+
+  setDependencyFileStatus(imageStatus)
+
+  if (imageStatus === 'error') {
     candidate = false
     reason = 'dependency-file-check-failed'
     console.log('  Image reference check failed:')
     for (const error of imageResult.errors) {
       console.log(`    - ${error}`)
     }
-  } else if (imageResult.status === 'invalid-trusted-images') {
+  } else if (imageStatus === 'invalid-trusted-images') {
     candidate = false
     reason = 'invalid-trusted-images'
     console.log('  Invalid trusted-images entries:')
     for (const entry of imageResult.invalidTrustedImages) {
       console.log(`    - ${entry}`)
     }
-  } else if (imageResult.status === 'unexpected-image-change') {
+  } else if (imageStatus === 'unexpected-image-change') {
     candidate = false
     reason = 'unexpected-image-change'
     console.log('  Changes other than an image tag or digest:')
     for (const violation of imageResult.violations) {
       console.log(`    - ${violation}`)
     }
-  } else if (imageResult.status === 'unpinned-image') {
+  } else if (imageStatus === 'unpinned-image') {
     candidate = false
     reason = 'unpinned-image'
     console.log('  Image references not pinned to a digest:')
     for (const image of imageResult.unpinnedImages) {
       console.log(`    - ${image}`)
     }
-  } else if (imageResult.status === 'digest-only-update') {
+  } else if (imageStatus === 'digest-only-update') {
     candidate = false
     reason = 'digest-only-update'
     console.log('  Image tags re-pushed with new content (digest changed, tag unchanged):')
     for (const image of imageResult.digestOnlyUpdates) {
       console.log(`    - ${image}`)
     }
-  } else if (imageResult.status === 'no-image-changes') {
+  } else if (imageStatus === 'no-image-changes') {
     candidate = false
     reason = 'no-image-changes'
     console.log('  No image references changed; manual review required.')
-  } else if (imageResult.status === 'untrusted-image') {
+  } else if (imageStatus === 'untrusted-image') {
     candidate = false
     reason = 'untrusted-image'
     console.log('  Images not listed in trusted-images:')
     for (const image of imageResult.untrustedImages) {
       console.log(`    - ${image}`)
     }
+  } else if (verifiedRebuild) {
+    console.log('  Digest-only updates verified as rebuilds; all changed image references are pinned and trusted.')
   } else {
     console.log('  All changed image references are pinned and trusted.')
   }
@@ -398,14 +432,19 @@ const checkedAt = resolveApprovalCheckedAt({
   existingPayload: existingApprovalComment?.payload,
   existingComment: existingApprovalComment?.comment,
   sha: pullRequest.head.sha,
-  dependencyKey
+  dependencyKey,
+  verifiedRebuild
 })
 const cooldownNoticed = hasUnappliedCooldownNotice(pullRequest.body)
+const rebuildDays = verifiedRebuild ? digestOnlyExtraDays : 0
+// One number for everything waited out before the quarantine: the cron adds it
+// to its own quarantine-days, whatever the reason for the days.
 const cooldownDays = resolveApprovalCooldownDays({
   existingPayload: existingApprovalComment?.payload,
   sha: pullRequest.head.sha,
   dependencyKey,
-  detectedCooldownDays: cooldownNoticed ? fallbackCooldownDays : 0
+  verifiedRebuild,
+  detectedCooldownDays: (cooldownNoticed ? fallbackCooldownDays : 0) + rebuildDays
 })
 const requiredAgeDays = requiredApprovalAgeDays({ quarantineDays, cooldownDays })
 const ageDays = calculateAgeDays(checkedAt)
@@ -420,8 +459,11 @@ outputs['automerge-enabled'] = pullRequest.auto_merge ? 'true' : 'false'
 if (cooldownNoticed) {
   console.log('  Dependabot could not apply its cooldown: the registry gave no publication date.')
 }
+if (rebuildDays > 0) {
+  console.log(`  Digest-only update: ${rebuildDays} day(s) added before the quarantine.`)
+}
 if (cooldownDays > 0) {
-  console.log(`  Waiting ${cooldownDays} day(s) for the missing cooldown before the ${quarantineDays}-day quarantine.`)
+  console.log(`  Waiting ${cooldownDays} day(s) before the ${quarantineDays}-day quarantine.`)
 }
 console.log(`  Approval age: ${ageDays} day(s)`)
 
@@ -435,7 +477,9 @@ const approvalCommentBody = buildApprovalComment({
   lockfileStatus: outputs['lockfile-status'],
   dependencyKey,
   checkedAt,
-  cooldownDays
+  cooldownDays,
+  rebuildDays,
+  details: approvalDetails
 })
 
 if (existingApprovalComment) {

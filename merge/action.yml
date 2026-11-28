@@ -29,6 +29,14 @@ inputs:
     description: Comma-separated image repositories trusted for docker and docker_compose auto-merge, e.g. docker.io/library/debian, or ghcr.io/my-org/* for every repository below that prefix. Use * to trust all images. Empty by default, so no image update auto-merges until repositories are listed.
     required: false
     default: ""
+  digest-only-updates:
+    description: What to do with a docker or docker_compose update that keeps the tag and changes only the digest. manual rejects it without contacting a registry. evidence rejects it and writes a comparison of the old and new image into the evaluation comment. verified-rebuild approves it when that comparison shows the old image rebuilt on a newer base image, and rejects it with the comparison otherwise. Docker Hub images in trusted-images only.
+    required: false
+    default: manual
+  digest-only-extra-days:
+    description: Days added before the quarantine for a digest-only update approved in verified-rebuild mode. The cron action reads them from the evaluation comment and needs v2.3.0 or later to do so.
+    required: false
+    default: "2"
 
 outputs:
   candidate:
@@ -53,7 +61,7 @@ outputs:
     description: Integer approval age in days for the current head SHA.
     value: ${{ steps.result.outputs.age-days }}
   cooldown-days:
-    description: Days added before the quarantine because Dependabot could not apply its cooldown; 0 when it did.
+    description: Days added before the quarantine, because Dependabot could not apply its cooldown, because a digest-only update was approved as a verified rebuild, or both; 0 otherwise.
     value: ${{ steps.result.outputs.cooldown-days }}
   dependency-file-status:
     description: Outcome of the dependency file policy check.
@@ -143,6 +151,8 @@ runs:
         METADATA_UPDATED_DEPENDENCIES_JSON: ${{ steps.metadata.outputs.updated-dependencies-json }}
         TRUSTED_ACTION_OWNERS: ${{ inputs.trusted-action-owners }}
         TRUSTED_IMAGES: ${{ inputs.trusted-images }}
+        DIGEST_ONLY_UPDATES: ${{ inputs.digest-only-updates }}
+        DIGEST_ONLY_EXTRA_DAYS: ${{ inputs.digest-only-extra-days }}
       run: node "$GITHUB_ACTION_PATH/../dist/evaluate-pull-request.js"
 
     - id: result
