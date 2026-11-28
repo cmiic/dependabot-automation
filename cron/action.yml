@@ -18,6 +18,11 @@ inputs:
     required: false
     default: "false"
 
+  veto-operators:
+    description: Comma-separated GitHub logins whose marked request-changes reviews hold a pull request until the review is dismissed.
+    required: false
+    default: ""
+
 outputs:
   processed-count:
     description: Number of open Dependabot PRs inspected.
@@ -50,6 +55,7 @@ runs:
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         QUARANTINE_DAYS: ${{ inputs.quarantine-days }}
+        VETO_OPERATORS: ${{ inputs.veto-operators }}
         MERGE_METHOD: ${{ inputs.merge-method }}
         APPROVE_PULL_REQUESTS: ${{ inputs.approve-pull-requests }}
       run: node "$GITHUB_ACTION_PATH/../dist/process-cron.js"

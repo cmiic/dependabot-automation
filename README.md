@@ -281,6 +281,11 @@ Shared inputs:
 - `merge-method`: default `squash`
 - `approve-pull-requests`: default `false`
   Submit a formal approving review for the selected eligible PR after quarantine. Requires the Actions approval setting described above. Accepts `"true"` or `"false"`; leaving it disabled preserves the existing merge behavior without submitting reviews.
+- `veto-operators`: default empty
+  Comma-separated GitHub logins trusted to hold a pull request. Set it on both the scheduled and the inline cron step.
+  A hold is a submitted `CHANGES_REQUESTED` review from a listed login whose first line is exactly `<!-- dependabot-automation:operator-veto -->`. While it stands, cron neither approves nor merges the pull request and disables auto-merge if it is enabled.
+  The hold follows the pull request, not the reviewed commit: it survives Dependabot rebases and updates to newer versions. Only dismissing the review releases it; a later approval by the same login does not. After release, the evaluator's original signal and quarantine govern eligibility again.
+  Cron reads reviews when it runs. To block a merge between runs as well, require reviews on the target branch and do not let the automation identity bypass that rule.
 
 ## Outputs
 
