@@ -6686,12 +6686,14 @@ var RegistryReader = class {
       this.tokens.delete(path6);
       response = await this.attempt(host, path6, url, init);
     }
-    for (let hop = 0; REDIRECT_STATUSES.has(response.status); hop += 1) {
+    let hops = 0;
+    while (REDIRECT_STATUSES.has(response.status)) {
       await response.body?.cancel();
       const location = response.headers.get("location");
-      if (hop >= MAX_REDIRECTS || !location) {
+      if (hops >= MAX_REDIRECTS || !location) {
         throw new RegistryError(`too many redirects for ${repository}`);
       }
+      hops += 1;
       url = redirectTarget(host, url, location);
       response = await this.attempt(host, path6, url, init);
     }
