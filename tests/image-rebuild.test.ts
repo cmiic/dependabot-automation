@@ -245,6 +245,27 @@ test('the base can be declared in labels, or by the digest of its index', async 
     oldSpec.baseAsIndex = true
   }))
   assert.equal(index.verified, true)
+
+  // A single image has no index of its own to name its platform.
+  const single = await collect(scenario((newSpec, oldSpec) => {
+    for (const spec of [newSpec, oldSpec]) {
+      spec.single = true
+      spec.baseAsIndex = true
+    }
+  }))
+  assert.deepEqual(failures(single), [])
+  assert.equal(single.verified, true)
+})
+
+test('the same files in another order are not a rebuild', async () => {
+  const link = { path: 'usr/local/bin/entrypoint', flag: '1', linkTarget: ENTRYPOINT }
+  const evidence = await collect(scenario((newSpec, oldSpec) => {
+    oldSpec.appLayers[2].push(link)
+    newSpec.appLayers[2].unshift(link)
+  }))
+
+  assert.equal(evidence.verified, false)
+  assert.deepEqual(failures(evidence), ['same-content: layer entries come in a different order, first at usr/local/bin/entrypoint'])
 })
 
 test('a different number of layers, or a layer format that cannot be read, is not a rebuild', async () => {
@@ -281,12 +302,12 @@ function entry (path: string, overrides: Partial<TarEntry> = {}): TarEntry {
 test('compareLayerEntries compares every property of every entry', () => {
   const base = [entry('usr/bin/tool', { mode: 0o755 }), entry('etc/config')]
 
-  assert.deepEqual(compareLayerEntries(base, base), { identical: 2, bookkeeping: [], violations: [] })
+  assert.deepEqual(compareLayerEntries(base, base), { identical: 2, bookkeeping: [], violations: [], reordered: null })
 
   for (const change of [{ sha256: 'b' }, { mode: 0o4755 }, { uid: 1 }, { gid: 1 }, { type: 'symlink' as const }, { linkTarget: 'x' }, { size: 2 }, { xattrs: { cap: '01' } }, { device: '1:3' }]) {
     assert.deepEqual(
       compareLayerEntries(base, [entry('usr/bin/tool', { mode: 0o755, ...change }), entry('etc/config')]),
-      { identical: 1, bookkeeping: [], violations: ['usr/bin/tool'] },
+      { identical: 1, bookkeeping: [], violations: ['usr/bin/tool'], reordered: null },
       JSON.stringify(change)
     )
   }
@@ -295,6 +316,21 @@ test('compareLayerEntries compares every property of every entry', () => {
   assert.deepEqual(compareLayerEntries(base, [...base, entry('opt/new')]).violations, ['opt/new'])
   // The same path written twice is not the same as written once.
   assert.deepEqual(compareLayerEntries(base, [...base, base[1]]).violations, ['etc/config'])
+})
+
+test('compareLayerEntries notices the same entries in another order', () => {
+  // Extracted in this order the link gets the new tool; the other way round
+  // it gets whatever a layer below has at that path.
+  const tool = entry('usr/bin/tool', { mode: 0o755 })
+  const link = entry('usr/bin/alias', { type: 'hardlink', linkTarget: 'usr/bin/tool', size: 0, sha256: '' })
+  const log = (sha256: string): TarEntry => entry('var/log/dpkg.log', { sha256 })
+
+  assert.equal(compareLayerEntries([tool, link], [link, tool]).reordered, 'usr/bin/alias')
+  assert.deepEqual(compareLayerEntries([tool, link], [link, tool]).violations, [])
+  // Bookkeeping that differs, or exists on one side only, has no place to keep.
+  assert.equal(compareLayerEntries([log('a'), tool, link], [tool, log('b'), link]).reordered, null)
+  assert.equal(compareLayerEntries([tool, link], [tool, link, log('b')]).reordered, null)
+  assert.equal(compareLayerEntries([log('a'), tool, link], [log('b'), link, tool]).reordered, 'usr/bin/alias')
 })
 
 test('isBookkeepingPath accepts the listed files and trees and nothing near them', () => {
@@ -367,12 +403,30 @@ test('listPlatforms separates images from attestations and notices duplicates', 
   assert.deepEqual([...list.attestations], [['sha256:amd', 'sha256:att']])
   assert.deepEqual(list.duplicates, ['linux/arm64/v8'])
   assert.throws(() => listPlatforms({ digest: 'sha256:top', mediaType: OCI_INDEX, body: { manifests: [{}] } }), /malformed image index/)
+
+  // An entry that names a platform is one a runtime can pull, whatever its
+  // annotations call it.
+  const disguised = listPlatforms({
+    digest: 'sha256:top',
+    mediaType: OCI_INDEX,
+    body: {
+      manifests: [
+        { digest: 'sha256:other', platform: { os: 'linux', architecture: 'amd64' }, annotations: { 'vnd.docker.reference.type': 'attestation-manifest', 'vnd.docker.reference.digest': 'sha256:amd' } },
+        { digest: 'sha256:amd', platform: { os: 'linux', architecture: 'amd64' } }
+      ]
+    }
+  })
+
+  assert.deepEqual(disguised.duplicates, ['linux/amd64'])
+  assert.deepEqual([...disguised.attestations], [])
 })
 
 test('inlineCode keeps registry text inside its code span', () => {
   assert.equal(inlineCode('1274f3ee'), '`1274f3ee`')
   assert.equal(inlineCode('a`b` @octocat\n::error::x | <img> ‮\u0007'), '`a\'b\' octocat ::error::x img`')
   assert.equal(inlineCode(''), '`(empty)`')
+  // A byte of a file name that is not UTF-8.
+  assert.equal(inlineCode('caf\udce9'), '`caf\\xe9`')
   assert.equal(inlineCode(null), '`(empty)`')
   assert.equal(inlineCode('x'.repeat(500)), `\`${'x'.repeat(120)}…\``)
 })

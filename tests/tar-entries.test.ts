@@ -22,6 +22,11 @@ function sha256 (content: string): string {
   return createHash('sha256').update(content).digest('hex')
 }
 
+// A GNU long-name header on its own, as the first half of a named entry.
+function tarLongName (): TarSpec {
+  return { path: '././@LongLink', flag: 'L', content: 'var/log/x\0' }
+}
+
 const LAYER: TarSpec[] = [
   { path: 'usr/', flag: '5' },
   { path: 'usr/local/bin/node', mode: 0o755, content: 'binary' },
@@ -115,7 +120,34 @@ test('readTarEntries reads GNU long link targets, binary numbers and skips globa
   latin1[3] = 0xe9
   latin1.fill(0x20, 148, 156)
   latin1.write(`${latin1.subarray(0, 512).reduce((sum, byte) => sum + byte, 0).toString(8).padStart(6, '0')}\0 `, 148, 'latin1')
-  assert.deepEqual((await read(latin1)).map(entry => entry.path), ['caf\\xe9'])
+  assert.deepEqual((await read(latin1)).map(entry => entry.path), ['caf\udce9'])
+})
+
+test('readTarEntries keeps names apart that differ only in bytes a decoder would drop or rewrite', async () => {
+  const entries = await read(tarArchive([
+    { path: '\ufeffentrypoint.sh', content: 'a' },
+    { path: 'entrypoint.sh', content: 'a' },
+    // The text a lossy reader would print for the byte 0xe9, as a name.
+    { path: 'caf\\xe9', content: 'a' }
+  ]))
+
+  assert.deepEqual(entries.map(entry => entry.path), ['\ufeffentrypoint.sh', 'entrypoint.sh', 'caf\\xe9'])
+  assert.equal(entries[0].path.length, 'entrypoint.sh'.length + 1)
+})
+
+test('readTarEntries refuses an entry that tar readers would extract differently', async () => {
+  const pax = { path: 'x', flag: 'x', content: '12 uid=1000\n' }
+
+  // A sparse file: the records move the name and the content.
+  await assert.rejects(read(tarArchive([{ path: 'var/log/x', content: 'data', pax: { 'GNU.sparse.name': 'usr/bin/tool' } }])), /unsupported sparse file entry/)
+  // Two pax headers: one reader merges them, another keeps the last.
+  await assert.rejects(read(tarArchive([pax, { path: 'usr/bin/tool', pax: { path: 'var/log/x' } }])), /more than one pax header/)
+  // A GNU long name and a pax path: which one wins depends on the reader.
+  await assert.rejects(read(tarArchive([{ path: 'usr/bin/tool', gnuLongName: true, pax: { path: 'var/log/x' } }])), /named by more than one extended header/)
+  await assert.rejects(read(tarArchive([{ path: 'link', flag: '2', linkTarget: 'a', gnuLongLink: true, pax: { linkpath: 'b' } }])), /named by more than one extended header/)
+  // A global header after an extended one: one reader then forgets the latter.
+  await assert.rejects(read(tarArchive([pax, { path: 'pax_global_header', flag: 'g', content: '9 a=b\n' }, { path: 'usr/bin/tool' }])), /global header between an entry and its extended header/)
+  await assert.rejects(read(tarArchive([tarLongName(), { path: 'pax_global_header', flag: 'g', content: '9 a=b\n' }, { path: 'usr/bin/tool' }])), /global header between an entry and its extended header/)
 })
 
 test('readTarEntries stops at the end-of-archive marker and reads the source to its end', async () => {

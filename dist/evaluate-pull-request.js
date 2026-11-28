@@ -5726,11 +5726,12 @@ function fieldBytes(block, start, length) {
   const end = field.indexOf(0);
   return end === -1 ? field : field.subarray(0, end);
 }
+var UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function decodeText(bytes) {
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return UTF8.decode(bytes);
   } catch {
-    return Buffer.from(bytes).toString("latin1").replaceAll(/[\u0080-ÿ]/g, (char) => `\\x${char.codePointAt(0)?.toString(16)}`);
+    return Array.from(bytes, (byte) => String.fromCodePoint(byte < 128 ? byte : 56320 + byte)).join("");
   }
 }
 function parseNumber(block, start, length) {
@@ -5790,12 +5791,31 @@ function paxInteger(value, name) {
   }
   return parsed;
 }
+function noOverrides() {
+  return { xattrs: {}, extended: false };
+}
+function isPending(overrides) {
+  return overrides.extended || overrides.path !== void 0 || overrides.linkTarget !== void 0;
+}
+function nameOnce(overrides, field, value) {
+  if (overrides[field] !== void 0) {
+    throw new TarError("entry is named by more than one extended header");
+  }
+  overrides[field] = value;
+}
 function applyPaxRecords(overrides, records) {
+  if (overrides.extended) {
+    throw new TarError("entry has more than one pax header");
+  }
+  overrides.extended = true;
   for (const [key, value] of records) {
+    if (key.startsWith("GNU.sparse.")) {
+      throw new TarError("unsupported sparse file entry");
+    }
     if (key === "path") {
-      overrides.path = decodeText(value);
+      nameOnce(overrides, "path", decodeText(value));
     } else if (key === "linkpath") {
-      overrides.linkTarget = decodeText(value);
+      nameOnce(overrides, "linkTarget", decodeText(value));
     } else if (key === "size") {
       overrides.size = paxInteger(value, key);
     } else if (key === "uid") {
@@ -5831,7 +5851,7 @@ function headerPath(block) {
 async function* readTarEntries(source, limits = {}) {
   const { maxUncompressedBytes, maxEntries } = { ...DEFAULT_LIMITS, ...limits };
   const reader = new ByteReader(source, maxUncompressedBytes);
-  let overrides = { xattrs: {} };
+  let overrides = noOverrides();
   let entries = 0;
   for (; ; ) {
     const block = await reader.readBlock();
@@ -5847,16 +5867,15 @@ async function* readTarEntries(source, limits = {}) {
       continue;
     }
     if (flag === "g") {
+      if (isPending(overrides)) {
+        throw new TarError("global header between an entry and its extended header");
+      }
       await readMetadata(reader, headerSize);
       continue;
     }
     if (flag === "L" || flag === "K") {
       const value = decodeText(trimAtNul(await readMetadata(reader, headerSize)));
-      if (flag === "L") {
-        overrides.path = value;
-      } else {
-        overrides.linkTarget = value;
-      }
+      nameOnce(overrides, flag === "L" ? "path" : "linkTarget", value);
       continue;
     }
     const type = ENTRY_TYPES[flag];
@@ -5889,7 +5908,7 @@ async function* readTarEntries(source, limits = {}) {
       sha256,
       xattrs: overrides.xattrs
     };
-    overrides = { xattrs: {} };
+    overrides = noOverrides();
   }
 }
 async function readGzipLayerEntries(source, limits = {}) {
@@ -5907,6 +5926,7 @@ async function readGzipLayerEntries(source, limits = {}) {
 var EvidenceError = class extends Error {
 };
 var SINGLE_PLATFORM = "single manifest";
+var NO_PLATFORM = "unknown/unknown";
 var PREFERRED_PLATFORM = "linux/amd64";
 var DIGEST2 = /^sha256:[0-9a-f]{64}$/;
 var CREATED = "org.opencontainers.image.created";
@@ -5970,14 +5990,14 @@ function listPlatforms(top) {
       throw new EvidenceError("malformed image index");
     }
     const annotations = asRecord(entry.annotations);
-    if (annotations?.["vnd.docker.reference.type"] === "attestation-manifest") {
+    const key = platformKey(entry.platform);
+    if (key === NO_PLATFORM && annotations?.["vnd.docker.reference.type"] === "attestation-manifest") {
       const subject = asString(annotations["vnd.docker.reference.digest"]);
       if (subject !== null) {
         list.attestations.set(subject, digest);
       }
       continue;
     }
-    const key = platformKey(entry.platform);
     if (list.platforms.has(key)) {
       list.duplicates.push(key);
     }
@@ -6048,6 +6068,9 @@ function declaredBase(image) {
   }
   return { name, repository: normalizeImageName(reference.name), tag: reference.tag, digest };
 }
+function basePlatform(platform, image) {
+  return platform === SINGLE_PLATFORM ? platformKey(image.config) : platform;
+}
 async function fetchBaseLayers(registry, base, platform) {
   let manifest = await registry.getManifest(base.repository, base.digest);
   if (Array.isArray(manifest.body.manifests)) {
@@ -6091,7 +6114,7 @@ function groupByPath(entries) {
 function compareLayerEntries(oldEntries, newEntries) {
   const before = groupByPath(oldEntries);
   const after = groupByPath(newEntries);
-  const comparison = { identical: 0, bookkeeping: [], violations: [] };
+  const comparison = { identical: 0, bookkeeping: [], violations: [], reordered: null };
   for (const path6 of [.../* @__PURE__ */ new Set([...before.keys(), ...after.keys()])].sort(compareStrings)) {
     const oldGroup = before.get(path6) ?? [];
     const newGroup = after.get(path6) ?? [];
@@ -6104,6 +6127,10 @@ function compareLayerEntries(oldEntries, newEntries) {
       comparison.violations.push(path6);
     }
   }
+  const differing = /* @__PURE__ */ new Set([...comparison.bookkeeping, ...comparison.violations]);
+  const order = (entries) => entries.filter((entry) => !differing.has(entry.path)).map((entry) => entry.path);
+  const oldOrder = order(oldEntries);
+  comparison.reordered = order(newEntries).find((path6, index) => path6 !== oldOrder[index]) ?? null;
   return comparison;
 }
 function packageVersions(document) {
@@ -6134,6 +6161,7 @@ async function fetchSbom(registry, repository, list, platform) {
   return typeof digest === "string" ? registry.getJson(repository, digest, MAX_SBOM_BYTES) : null;
 }
 async function compareContent({ registry, repository, oldLayers, newLayers, platform }) {
+  let reordered = null;
   for (const [index, oldLayer] of oldLayers.entries()) {
     const newLayer = newLayers[index];
     if (oldLayer.digest === newLayer.digest) {
@@ -6149,9 +6177,13 @@ async function compareContent({ registry, repository, oldLayers, newLayers, plat
     platform.identicalEntries += comparison.identical;
     platform.bookkeepingPaths.push(...comparison.bookkeeping);
     platform.otherPaths.push(...comparison.violations);
+    reordered ??= comparison.reordered;
   }
   platform.contentCompared = true;
-  return platform.otherPaths.length > 0 ? `${platform.otherPaths.length} path(s) differ outside package-manager bookkeeping` : null;
+  if (platform.otherPaths.length > 0) {
+    return `${platform.otherPaths.length} path(s) differ outside package-manager bookkeeping`;
+  }
+  return reordered === null ? null : `layer entries come in a different order, first at ${reordered}`;
 }
 async function comparePlatform({ registry, repository, trusted, evidence, platform, oldImage, newImage }) {
   const fail = (criterion, detail) => {
@@ -6177,8 +6209,8 @@ async function comparePlatform({ registry, repository, trusted, evidence, platfo
     fail("base-declared", `base image ${newBase.repository} is not in trusted-images`);
     return;
   }
-  const oldBaseLayers = await fetchBaseLayers(registry, oldBase, platform.platform);
-  const newBaseLayers = await fetchBaseLayers(registry, newBase, platform.platform);
+  const oldBaseLayers = await fetchBaseLayers(registry, oldBase, basePlatform(platform.platform, oldImage));
+  const newBaseLayers = await fetchBaseLayers(registry, newBase, basePlatform(platform.platform, newImage));
   if (oldBaseLayers === null || !startsWith(oldImage.layers, oldBaseLayers)) {
     fail("base-genuine", "old image does not start with the layers of its declared base");
     return;
@@ -6307,7 +6339,7 @@ async function collectRebuildEvidence({ change, trusted, registry }) {
   return evidence;
 }
 function inlineCode(value, maxLength = 120) {
-  const text = String(value ?? "").replaceAll(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").replaceAll("`", "'").replaceAll(/[|@<>]/g, " ").replaceAll(/\s+/g, " ").trim();
+  const text = String(value ?? "").replaceAll(new RegExp("\\p{Cs}", "gu"), (char) => `\\x${((char.codePointAt(0) ?? 0) & 255).toString(16)}`).replaceAll(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").replaceAll("`", "'").replaceAll(/[|@<>]/g, " ").replaceAll(/\s+/g, " ").trim();
   const shown = text.length > maxLength ? `${text.slice(0, maxLength)}\u2026` : text;
   return `\`${shown === "" ? "(empty)" : shown}\``;
 }

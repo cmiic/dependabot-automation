@@ -135,13 +135,17 @@ function fieldBytes (block: Buffer, start: number, length: number): Buffer {
   return end === -1 ? field : field.subarray(0, end)
 }
 
+// A byte order mark is part of a file name, not a hint about its encoding.
+const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+
 // Lossless for any byte sequence: two different names never decode to the same
-// string, which a replacement character would allow.
+// string. A name that is not UTF-8 keeps each of its bytes above ASCII as a
+// lone surrogate, which no UTF-8 name decodes to.
 function decodeText (bytes: Uint8Array): string {
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    return UTF8.decode(bytes)
   } catch {
-    return Buffer.from(bytes).toString('latin1').replaceAll(/[\u0080-ÿ]/g, char => `\\x${char.codePointAt(0)?.toString(16)}`)
+    return Array.from(bytes, byte => String.fromCodePoint(byte < 0x80 ? byte : 0xdc00 + byte)).join('')
   }
 }
 
@@ -232,14 +236,46 @@ interface Overrides {
   uid?: number
   gid?: number
   xattrs: Record<string, string>
+  // Whether a pax header has been read for the entry that comes next.
+  extended: boolean
+}
+
+function noOverrides (): Overrides {
+  return { xattrs: {}, extended: false }
+}
+
+function isPending (overrides: Overrides): boolean {
+  return overrides.extended || overrides.path !== undefined || overrides.linkTarget !== undefined
+}
+
+// Tar readers disagree about which of two headers that name the same entry
+// wins. What one of them would extract under another name is not compared
+// under this one, so such an entry is refused.
+function nameOnce (overrides: Overrides, field: 'path' | 'linkTarget', value: string): void {
+  if (overrides[field] !== undefined) {
+    throw new TarError('entry is named by more than one extended header')
+  }
+
+  overrides[field] = value
 }
 
 function applyPaxRecords (overrides: Overrides, records: Map<string, Buffer>): void {
+  if (overrides.extended) {
+    throw new TarError('entry has more than one pax header')
+  }
+
+  overrides.extended = true
+
   for (const [key, value] of records) {
+    if (key.startsWith('GNU.sparse.')) {
+      // These change the name and the content a reader extracts.
+      throw new TarError('unsupported sparse file entry')
+    }
+
     if (key === 'path') {
-      overrides.path = decodeText(value)
+      nameOnce(overrides, 'path', decodeText(value))
     } else if (key === 'linkpath') {
-      overrides.linkTarget = decodeText(value)
+      nameOnce(overrides, 'linkTarget', decodeText(value))
     } else if (key === 'size') {
       overrides.size = paxInteger(value, key)
     } else if (key === 'uid') {
@@ -285,7 +321,7 @@ function headerPath (block: Buffer): string {
 export async function* readTarEntries (source: AsyncIterable<Uint8Array>, limits: Partial<TarLimits> = {}): AsyncGenerator<TarEntry> {
   const { maxUncompressedBytes, maxEntries } = { ...DEFAULT_LIMITS, ...limits }
   const reader = new ByteReader(source, maxUncompressedBytes)
-  let overrides: Overrides = { xattrs: {} }
+  let overrides = noOverrides()
   let entries = 0
 
   for (;;) {
@@ -310,7 +346,12 @@ export async function* readTarEntries (source: AsyncIterable<Uint8Array>, limits
 
     if (flag === 'g') {
       // Global records set defaults such as a comment; nothing an image layer
-      // carries a path or an owner in.
+      // carries a path or an owner in. Readers disagree about whether one
+      // discards the extended headers read before it.
+      if (isPending(overrides)) {
+        throw new TarError('global header between an entry and its extended header')
+      }
+
       await readMetadata(reader, headerSize)
       continue
     }
@@ -318,11 +359,7 @@ export async function* readTarEntries (source: AsyncIterable<Uint8Array>, limits
     if (flag === 'L' || flag === 'K') {
       const value = decodeText(trimAtNul(await readMetadata(reader, headerSize)))
 
-      if (flag === 'L') {
-        overrides.path = value
-      } else {
-        overrides.linkTarget = value
-      }
+      nameOnce(overrides, flag === 'L' ? 'path' : 'linkTarget', value)
 
       continue
     }
@@ -366,7 +403,7 @@ export async function* readTarEntries (source: AsyncIterable<Uint8Array>, limits
       xattrs: overrides.xattrs
     }
 
-    overrides = { xattrs: {} }
+    overrides = noOverrides()
   }
 }
 

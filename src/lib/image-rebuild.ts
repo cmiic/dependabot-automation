@@ -71,6 +71,9 @@ export interface LayerComparison {
   identical: number
   bookkeeping: string[]
   violations: string[]
+  // The first path that comes at another place among the entries both layers
+  // have; null when they come in the same order.
+  reordered: string | null
 }
 
 class EvidenceError extends Error {}
@@ -102,6 +105,9 @@ interface DeclaredBase {
 }
 
 const SINGLE_PLATFORM = 'single manifest'
+// What an index entry that is not an image carries where an image has its
+// platform; no runtime selects it.
+const NO_PLATFORM = 'unknown/unknown'
 const PREFERRED_PLATFORM = 'linux/amd64'
 const DIGEST = /^sha256:[0-9a-f]{64}$/
 const CREATED = 'org.opencontainers.image.created'
@@ -188,8 +194,11 @@ export function listPlatforms (top: RegistryManifest): PlatformList {
     }
 
     const annotations = asRecord(entry.annotations)
+    const key = platformKey(entry.platform)
 
-    if (annotations?.['vnd.docker.reference.type'] === 'attestation-manifest') {
+    // A runtime picks an entry by its platform and does not read annotations:
+    // one that names a platform is an image, whatever it says it is.
+    if (key === NO_PLATFORM && annotations?.['vnd.docker.reference.type'] === 'attestation-manifest') {
       const subject = asString(annotations['vnd.docker.reference.digest'])
 
       if (subject !== null) {
@@ -198,8 +207,6 @@ export function listPlatforms (top: RegistryManifest): PlatformList {
 
       continue
     }
-
-    const key = platformKey(entry.platform)
 
     if (list.platforms.has(key)) {
       list.duplicates.push(key)
@@ -303,6 +310,12 @@ function declaredBase (image: PlatformImage): DeclaredBase | string {
   return { name, repository: normalizeImageName(reference.name), tag: reference.tag, digest }
 }
 
+// The platform an image is for, as an index of its base would list it. A
+// single manifest stands in no index that says so; its config does.
+function basePlatform (platform: string, image: PlatformImage): string {
+  return platform === SINGLE_PLATFORM ? platformKey(image.config) : platform
+}
+
 async function fetchBaseLayers (registry: ImageRegistry, base: DeclaredBase, platform: string): Promise<string[] | null> {
   let manifest = await registry.getManifest(base.repository, base.digest)
 
@@ -368,7 +381,7 @@ function groupByPath (entries: TarEntry[]): Map<string, TarEntry[]> {
 export function compareLayerEntries (oldEntries: TarEntry[], newEntries: TarEntry[]): LayerComparison {
   const before = groupByPath(oldEntries)
   const after = groupByPath(newEntries)
-  const comparison: LayerComparison = { identical: 0, bookkeeping: [], violations: [] }
+  const comparison: LayerComparison = { identical: 0, bookkeeping: [], violations: [], reordered: null }
 
   for (const path of [...new Set([...before.keys(), ...after.keys()])].sort(compareStrings)) {
     const oldGroup = before.get(path) ?? []
@@ -384,6 +397,14 @@ export function compareLayerEntries (oldEntries: TarEntry[], newEntries: TarEntr
       comparison.violations.push(path)
     }
   }
+
+  // What a hard link points at depends on what was extracted before it, so
+  // the same entries in another order can be another file system.
+  const differing = new Set([...comparison.bookkeeping, ...comparison.violations])
+  const order = (entries: TarEntry[]): string[] => entries.filter(entry => !differing.has(entry.path)).map(entry => entry.path)
+  const oldOrder = order(oldEntries)
+
+  comparison.reordered = order(newEntries).find((path, index) => path !== oldOrder[index]) ?? null
 
   return comparison
 }
@@ -438,6 +459,8 @@ async function compareContent ({ registry, repository, oldLayers, newLayers, pla
   newLayers: LayerDescriptor[]
   platform: PlatformEvidence
 }): Promise<string | null> {
+  let reordered: string | null = null
+
   for (const [index, oldLayer] of oldLayers.entries()) {
     const newLayer = newLayers[index]
 
@@ -457,13 +480,16 @@ async function compareContent ({ registry, repository, oldLayers, newLayers, pla
     platform.identicalEntries += comparison.identical
     platform.bookkeepingPaths.push(...comparison.bookkeeping)
     platform.otherPaths.push(...comparison.violations)
+    reordered ??= comparison.reordered
   }
 
   platform.contentCompared = true
 
-  return platform.otherPaths.length > 0
-    ? `${platform.otherPaths.length} path(s) differ outside package-manager bookkeeping`
-    : null
+  if (platform.otherPaths.length > 0) {
+    return `${platform.otherPaths.length} path(s) differ outside package-manager bookkeeping`
+  }
+
+  return reordered === null ? null : `layer entries come in a different order, first at ${reordered}`
 }
 
 async function comparePlatform ({ registry, repository, trusted, evidence, platform, oldImage, newImage }: {
@@ -508,8 +534,8 @@ async function comparePlatform ({ registry, repository, trusted, evidence, platf
     return
   }
 
-  const oldBaseLayers = await fetchBaseLayers(registry, oldBase, platform.platform)
-  const newBaseLayers = await fetchBaseLayers(registry, newBase, platform.platform)
+  const oldBaseLayers = await fetchBaseLayers(registry, oldBase, basePlatform(platform.platform, oldImage))
+  const newBaseLayers = await fetchBaseLayers(registry, newBase, basePlatform(platform.platform, newImage))
 
   if (oldBaseLayers === null || !startsWith(oldImage.layers, oldBaseLayers)) {
     fail('base-genuine', 'old image does not start with the layers of its declared base')
@@ -702,6 +728,9 @@ export async function collectRebuildEvidence ({ change, trusted, registry }: {
 // that could end the span or address someone taken out.
 export function inlineCode (value: unknown, maxLength = 120): string {
   const text = String(value ?? '')
+    // A byte of a name that is not UTF-8, which the layer reader keeps as a
+    // lone surrogate.
+    .replaceAll(/\p{Cs}/gu, char => `\\x${((char.codePointAt(0) ?? 0) & 0xff).toString(16)}`)
     .replaceAll(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ')
     .replaceAll('`', '\'')
     .replaceAll(/[|@<>]/g, ' ')
