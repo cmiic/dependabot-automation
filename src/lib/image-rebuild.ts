@@ -159,7 +159,9 @@ export function stableStringify (value: unknown): string {
     return JSON.stringify(value) ?? 'null'
   }
 
-  return `{${Object.keys(record).sort(compareStrings).map(key => `${JSON.stringify(key)}:${stableStringify(record[key])}`).join(',')}}`
+  const members = Object.keys(record).sort(compareStrings).map(key => `${JSON.stringify(key)}:${stableStringify(record[key])}`)
+
+  return `{${members.join(',')}}`
 }
 
 function platformKey (platform: unknown): string {
@@ -171,8 +173,9 @@ function platformKey (platform: unknown): string {
 
   const variant = asString(record.variant)
   const osVersion = asString(record['os.version'])
+  const name = [asString(record.os) ?? 'unknown', asString(record.architecture) ?? 'unknown', ...(variant === null ? [] : [variant])].join('/')
 
-  return `${asString(record.os) ?? 'unknown'}/${asString(record.architecture) ?? 'unknown'}${variant ? `/${variant}` : ''}${osVersion ? `@${osVersion}` : ''}`
+  return osVersion === null ? name : `${name}@${osVersion}`
 }
 
 export function listPlatforms (top: RegistryManifest): PlatformList {
@@ -545,8 +548,14 @@ async function comparePlatform ({ registry, repository, trusted, evidence, platf
   const oldBase = declaredBase(oldImage)
   const newBase = declaredBase(newImage)
 
-  if (typeof oldBase === 'string' || typeof newBase === 'string') {
-    fail('base-declared', typeof newBase === 'string' ? `new image ${newBase}` : `old image ${oldBase}`)
+  if (typeof newBase === 'string') {
+    fail('base-declared', `new image ${newBase}`)
+
+    return
+  }
+
+  if (typeof oldBase === 'string') {
+    fail('base-declared', `old image ${oldBase}`)
 
     return
   }
@@ -762,11 +771,11 @@ export async function collectRebuildEvidence ({ change, trusted, registry }: {
 // Registry content is written by whoever published the image and ends up in a
 // comment the bot posts. It is shown only inside a code span, with everything
 // that could end the span or address someone taken out.
-export function inlineCode (value: unknown, maxLength = 120): string {
-  const text = String(value ?? '')
+export function inlineCode (value: string | null | undefined, maxLength = 120): string {
+  const text = (value ?? '')
     // A byte of a name that is not UTF-8, which the layer reader keeps as a
     // lone surrogate.
-    .replaceAll(/\p{Cs}/gu, char => `\\x${((char.codePointAt(0) ?? 0) & 0xff).toString(16)}`)
+    .replaceAll(/\p{Cs}/gu, char => String.raw`\x` + ((char.codePointAt(0) ?? 0) & 0xff).toString(16))
     .replaceAll(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ')
     .replaceAll('`', '\'')
     .replaceAll(/[|@<>]/g, ' ')
@@ -787,9 +796,15 @@ function changed (before: string | null, after: string | null, format: (value: s
   return before === after ? `${format(after)} (unchanged)` : `${format(before)} → ${format(after)}`
 }
 
+interface FailureGroup {
+  criterion: Criterion
+  detail: string
+  platforms: string[]
+}
+
 // The same finding on four platforms is one finding.
-function groupFailures (failures: CriterionFailure[]): { criterion: Criterion, detail: string, platforms: string[] }[] {
-  const groups = new Map<string, { criterion: Criterion, detail: string, platforms: string[] }>()
+function groupFailures (failures: CriterionFailure[]): FailureGroup[] {
+  const groups = new Map<string, FailureGroup>()
 
   for (const { criterion, detail, platform } of failures) {
     const key = `${criterion}\n${detail}`
@@ -813,16 +828,13 @@ function verdict (evidence: RebuildEvidence): string {
   return evidence.verified ? 'verified rebuild' : 'not verified'
 }
 
-function renderOne (evidence: RebuildEvidence): string[] {
-  const digest = (value: string | null): string => inlineCode(shortDigest(value))
-  const lines = [
-    `**${inlineCode(evidence.image)}** ${digest(evidence.fromDigest)} → ${digest(evidence.toDigest)}: ${verdict(evidence)}`,
-    ''
-  ]
+function renderDigest (value: string | null): string {
+  return inlineCode(shortDigest(value))
+}
 
-  if (evidence.unavailable !== null) {
-    lines.push(`- No comparison was made: ${inlineCode(evidence.unavailable, 200)}`)
-  }
+// Why the update is not a verified rebuild, if it is not.
+function renderFindings (evidence: RebuildEvidence): string[] {
+  const lines = evidence.unavailable === null ? [] : [`- No comparison was made: ${inlineCode(evidence.unavailable, 200)}`]
 
   for (const failure of groupFailures(evidence.failures)) {
     const where = failure.platforms.length === 0 ? '' : ` on ${listed(failure.platforms, 12)}`
@@ -830,56 +842,92 @@ function renderOne (evidence: RebuildEvidence): string[] {
     lines.push(`- Failed ${inlineCode(failure.criterion)}${where}: ${inlineCode(failure.detail, 200)}`)
   }
 
-  const primary = primaryPlatform(evidence)
+  return lines
+}
 
-  if (primary === undefined) {
-    return lines
+function renderBase (evidence: RebuildEvidence, primary: PlatformEvidence): string[] {
+  if (primary.baseName === null) {
+    return []
   }
 
+  let current = ''
+
+  if (evidence.baseCurrent !== null) {
+    current = evidence.baseCurrent ? '; the base tag serves the new digest' : '; the base tag no longer serves the new digest'
+  }
+
+  return [`- Base ${inlineCode(primary.baseName)}: ${changed(primary.oldBaseDigest, primary.newBaseDigest, renderDigest)}${current}`]
+}
+
+function renderContent (evidence: RebuildEvidence): string[] {
   const compared = evidence.platforms.filter(platform => platform.contentCompared)
   const bookkeeping = [...new Set(evidence.platforms.flatMap(platform => platform.bookkeepingPaths))].sort(compareStrings)
   const others = [...new Set(evidence.platforms.flatMap(platform => platform.otherPaths))].sort(compareStrings)
+  const lines: string[] = []
 
-  lines.push(
-    `- Built (${inlineCode(primary.platform)}): ${changed(primary.oldCreated, primary.newCreated)}`,
-    `- Source revision, as the image states it: ${changed(primary.oldRevision, primary.newRevision)}`
-  )
+  if (compared.length === 0) {
+    lines.push('- Files above the base were not compared.')
+  } else {
+    const identical = compared.reduce((sum, platform) => sum + platform.identicalEntries, 0)
 
-  if (primary.baseName !== null) {
-    const current = evidence.baseCurrent === null ? '' : `; the base tag ${evidence.baseCurrent ? 'serves' : 'no longer serves'} the new digest`
-
-    lines.push(`- Base ${inlineCode(primary.baseName)}: ${changed(primary.oldBaseDigest, primary.newBaseDigest, digest)}${current}`)
-  }
-
-  if (compared.length > 0) {
     lines.push(
-      `- Files above the base, compared on ${listed(compared.map(platform => platform.platform), 12)}: ${compared.reduce((sum, platform) => sum + platform.identicalEntries, 0)} identical entries in rebuilt layers`,
+      `- Files above the base, compared on ${listed(compared.map(platform => platform.platform), 12)}: ${identical} identical entries in rebuilt layers`,
       `- Package-manager bookkeeping that differs: ${bookkeeping.length === 0 ? 'none' : listed(bookkeeping, MAX_LISTED_PATHS)}`
     )
-  } else {
-    lines.push('- Files above the base were not compared.')
   }
 
   if (others.length > 0) {
     lines.push(`- Other paths that differ: ${listed(others, MAX_LISTED_PATHS)}`)
   }
 
-  if (evidence.packageChanges !== null) {
-    const shown = evidence.packageChanges.slice(0, MAX_LISTED_PACKAGES)
-    const more = evidence.packageChanges.length - shown.length
+  return lines
+}
 
-    lines.push(
-      `- Package changes on ${inlineCode(evidence.packagePlatform)}, from the SBOM the image carries (unsigned, the publisher's own claim):${shown.length === 0 ? ' none' : ''}`,
-      ...shown.map(change => `  - ${inlineCode(change.name)}: ${inlineCode(change.from)} → ${inlineCode(change.to)}`),
-      ...(more > 0 ? [`  - and ${more} more`] : [])
-    )
+function renderPackages (evidence: RebuildEvidence): string[] {
+  if (evidence.packageChanges === null) {
+    return []
   }
 
-  return lines
+  const shown = evidence.packageChanges.slice(0, MAX_LISTED_PACKAGES)
+  const more = evidence.packageChanges.length - shown.length
+
+  return [
+    `- Package changes on ${inlineCode(evidence.packagePlatform)}, from the SBOM the image carries (unsigned, the publisher's own claim):${shown.length === 0 ? ' none' : ''}`,
+    ...shown.map(change => `  - ${inlineCode(change.name)}: ${inlineCode(change.from)} → ${inlineCode(change.to)}`),
+    ...(more > 0 ? [`  - and ${more} more`] : [])
+  ]
+}
+
+function renderOne (evidence: RebuildEvidence): string[] {
+  const lines = [
+    `**${inlineCode(evidence.image)}** ${renderDigest(evidence.fromDigest)} → ${renderDigest(evidence.toDigest)}: ${verdict(evidence)}`,
+    '',
+    ...renderFindings(evidence)
+  ]
+  const primary = primaryPlatform(evidence)
+
+  if (primary === undefined) {
+    return lines
+  }
+
+  return [
+    ...lines,
+    `- Built (${inlineCode(primary.platform)}): ${changed(primary.oldCreated, primary.newCreated)}`,
+    `- Source revision, as the image states it: ${changed(primary.oldRevision, primary.newRevision)}`,
+    ...renderBase(evidence, primary),
+    ...renderContent(evidence),
+    ...renderPackages(evidence)
+  ]
 }
 
 function plainText (value: string, maxLength = 200): string {
   return inlineCode(value, maxLength).slice(1, -1)
+}
+
+function summarizeFailure (failure: FailureGroup): string {
+  const where = failure.platforms.length === 0 ? '' : ` on ${failure.platforms.map(platform => plainText(platform)).join(', ')}`
+
+  return `  failed ${failure.criterion}${where}: ${plainText(failure.detail)}`
 }
 
 // One line per finding for the workflow log, with the same care as the
@@ -888,7 +936,7 @@ export function summarizeEvidence (evidence: RebuildEvidence[]): string[] {
   return evidence.flatMap(item => [
     `- ${plainText(item.image)}: ${verdict(item)}`,
     ...(item.unavailable === null ? [] : [`  no comparison was made: ${plainText(item.unavailable)}`]),
-    ...groupFailures(item.failures).map(failure => `  failed ${failure.criterion}${failure.platforms.length === 0 ? '' : ` on ${failure.platforms.map(platform => plainText(platform)).join(', ')}`}: ${plainText(failure.detail)}`)
+    ...groupFailures(item.failures).map(failure => summarizeFailure(failure))
   ])
 }
 

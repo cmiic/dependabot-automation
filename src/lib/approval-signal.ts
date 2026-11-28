@@ -189,7 +189,7 @@ function parseWholeDays (raw: string | null | undefined, input: string, fallback
   const days = /^\d+$/.test(value) ? Number.parseInt(value, 10) : Number.NaN
 
   if (!Number.isSafeInteger(days)) {
-    throw new Error(`${input} must be a whole number of days, got "${value}"`)
+    throw new TypeError(`${input} must be a whole number of days, got "${value}"`)
   }
 
   return days

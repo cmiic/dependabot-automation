@@ -73,7 +73,8 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
 const MAX_REDIRECTS = 3
 const DIGEST = /^sha256:[0-9a-f]{64}$/
 const TAG = /^\w[\w.-]{0,127}$/
-const REPOSITORY_PATH = /^[a-z0-9]+(?:[._-]+[a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-]+[a-z0-9]+)*)*$/
+// One component of a repository path, such as `library` or `node`.
+const PATH_COMPONENT = /^[a-z0-9]+(?:[._-]+[a-z0-9]+)*$/
 
 function describeFailure (error: unknown): string {
   if (error instanceof Error) {
@@ -81,6 +82,19 @@ function describeFailure (error: unknown): string {
   }
 
   return String(error)
+}
+
+// Where a redirect leads, or an error when that is anywhere but the
+// registry's own hosts over plain HTTPS.
+function redirectTarget (host: RegistryHost, from: URL, location: string): URL {
+  const next = new URL(location, from)
+  const allowedHost = next.hostname === host.api || host.redirectSuffixes.some(suffix => next.hostname.endsWith(suffix))
+
+  if (next.protocol !== 'https:' || next.port !== '' || next.username !== '' || next.password !== '' || !allowedHost) {
+    throw new RegistryError(`redirect outside the registry refused: ${next.protocol}//${next.host}`)
+  }
+
+  return next
 }
 
 export class RegistryReader implements ImageRegistry {
@@ -103,7 +117,7 @@ export class RegistryReader implements ImageRegistry {
       throw new RegistryError(`registry not supported: ${domain}`)
     }
 
-    if (!REPOSITORY_PATH.test(path)) {
+    if (!path.split('/').every(component => PATH_COMPONENT.test(component))) {
       throw new RegistryError(`invalid repository name: ${repository}`)
     }
 
@@ -157,48 +171,32 @@ export class RegistryReader implements ImageRegistry {
     return token
   }
 
+  // One request. The bearer token goes to the API host and nowhere else.
+  private async attempt (host: RegistryHost, path: string, url: URL, init: { method?: string, accept?: string, signal: AbortSignal }): Promise<Response> {
+    const headers: Record<string, string> = init.accept ? { accept: init.accept } : {}
+
+    if (url.hostname === host.api) {
+      headers.authorization = `Bearer ${await this.token(host, path)}`
+    }
+
+    return this.send(url, { method: init.method ?? 'GET', headers, redirect: 'manual', signal: init.signal })
+  }
+
   // Follows redirects by hand: each hop is checked against the registry's own
-  // hosts, and the bearer token never leaves the API host.
+  // hosts.
   private async request (repository: string, resource: string, init: { method?: string, accept?: string, signal: AbortSignal }): Promise<Response> {
     const { host, path } = this.locate(repository)
     let url = new URL(`https://${host.api}/v2/${path}/${resource}`)
-    let refreshed = false
+    let response = await this.attempt(host, path, url, init)
 
-    for (let hop = 0; ; hop += 1) {
-      const headers: Record<string, string> = {}
+    // A token lives for a few minutes; one that ran out is replaced once.
+    if (response.status === 401) {
+      await response.body?.cancel()
+      this.tokens.delete(path)
+      response = await this.attempt(host, path, url, init)
+    }
 
-      if (init.accept) {
-        headers.accept = init.accept
-      }
-
-      if (url.hostname === host.api) {
-        headers.authorization = `Bearer ${await this.token(host, path)}`
-      }
-
-      const response = await this.send(url, { method: init.method ?? 'GET', headers, redirect: 'manual', signal: init.signal })
-
-      // A token lives for a few minutes; one that ran out is replaced once.
-      if (response.status === 401 && url.hostname === host.api && !refreshed) {
-        await response.body?.cancel()
-        this.tokens.delete(path)
-        refreshed = true
-        hop -= 1
-        continue
-      }
-
-      if (!REDIRECT_STATUSES.has(response.status)) {
-        if (!response.ok) {
-          await response.body?.cancel()
-
-          // Registries limit anonymous requests per address and per hour.
-          throw new RegistryError(response.status === 429
-            ? `rate limited by the registry while reading ${repository}; a later re-run can succeed`
-            : `${resource.split('/')[0]} request for ${repository} failed with status ${response.status}`)
-        }
-
-        return response
-      }
-
+    for (let hop = 0; REDIRECT_STATUSES.has(response.status); hop += 1) {
       await response.body?.cancel()
 
       const location = response.headers.get('location')
@@ -207,15 +205,20 @@ export class RegistryReader implements ImageRegistry {
         throw new RegistryError(`too many redirects for ${repository}`)
       }
 
-      const next = new URL(location, url)
-      const allowedHost = next.hostname === host.api || host.redirectSuffixes.some(suffix => next.hostname.endsWith(suffix))
-
-      if (next.protocol !== 'https:' || next.port !== '' || next.username !== '' || next.password !== '' || !allowedHost) {
-        throw new RegistryError(`redirect outside the registry refused: ${next.protocol}//${next.host}`)
-      }
-
-      url = next
+      url = redirectTarget(host, url, location)
+      response = await this.attempt(host, path, url, init)
     }
+
+    if (response.ok) {
+      return response
+    }
+
+    await response.body?.cancel()
+
+    // Registries limit anonymous requests per address and per hour.
+    throw new RegistryError(response.status === 429
+      ? `rate limited by the registry while reading ${repository}; a later re-run can succeed`
+      : `${resource.split('/')[0]} request for ${repository} failed with status ${response.status}`)
   }
 
   private count (bytes: number, limit: number, seen: number): void {

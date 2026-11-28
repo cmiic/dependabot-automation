@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream'
 import { gzipSync } from 'node:zlib'
 
 // A tar writer just large enough to build layer fixtures: one header block per
@@ -128,11 +129,12 @@ export function tarEntry (spec: TarSpec): Buffer {
   }
 
   const split = spec.prefixLength ?? 0
+  const nameStart = split === 0 ? 0 : split + 1
 
   blocks.push(
     header({
       ...common,
-      name: spec.gnuLongName ? 'truncated' : spec.path.slice(split === 0 ? 0 : split + 1),
+      name: spec.gnuLongName ? 'truncated' : spec.path.slice(nameStart),
       prefix: spec.path.slice(0, split),
       flag,
       size: content.length,
@@ -155,10 +157,14 @@ export function gzipLayer (specs: TarSpec[]): Buffer {
   return gzipSync(tarArchive(specs))
 }
 
-// Splits a buffer the way a network stream arrives: in pieces that respect no
-// block boundary.
-export async function* inChunks (data: Uint8Array, size = 700): AsyncGenerator<Uint8Array> {
+function* pieces (data: Uint8Array, size: number): Generator<Uint8Array> {
   for (let offset = 0; offset < data.length; offset += size) {
     yield data.subarray(offset, offset + size)
   }
+}
+
+// Splits a buffer the way a network stream arrives: in pieces that respect no
+// block boundary, handed over one at a time.
+export function inChunks (data: Uint8Array, size = 700): AsyncIterable<Uint8Array> {
+  return Readable.from(pieces(data, size))
 }

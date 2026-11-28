@@ -81,7 +81,7 @@ export class FakeRegistry implements ImageRegistry {
   async getManifest (repository: string, digest: string): Promise<RegistryManifest> {
     const body = this.document(repository, digest)
 
-    return { digest, mediaType: String(body.mediaType ?? ''), body }
+    return { digest, mediaType: typeof body.mediaType === 'string' ? body.mediaType : '', body }
   }
 
   async getJson (repository: string, digest: string): Promise<unknown> {
@@ -175,72 +175,105 @@ function baseRepository (spec: ImageSpec): string {
   return normalizeImageName((spec.baseName ?? 'debian').split(':')[0])
 }
 
+interface PublishedBase {
+  layer: string
+  manifest: string
+  index: string
+}
+
+// Publishes the base image for one platform. `entries` is the base index so
+// far, which this platform joins.
+function publishBase (registry: FakeRegistry, spec: ImageSpec, platform: string, layer: Buffer, entries: Record<string, unknown>[]): PublishedBase {
+  const repository = baseRepository(spec)
+  const layerDigest = registry.putBlob(repository, layer)
+  const manifest = registry.putDocument(repository, {
+    mediaType: OCI_MANIFEST,
+    config: { digest: registry.putDocument(repository, { ...platformObject(platform), config: {} }) },
+    layers: [{ mediaType: GZIP_LAYER, digest: layerDigest }]
+  })
+
+  entries.push({ mediaType: OCI_MANIFEST, digest: manifest, platform: platformObject(platform) })
+
+  return { layer: layerDigest, manifest, index: registry.putDocument(repository, { mediaType: OCI_INDEX, manifests: [...entries] }) }
+}
+
+// What the image says about its base: nothing, a name, or a name and a digest.
+function declaredBase (spec: ImageSpec, base: PublishedBase): Record<string, string> {
+  if (spec.baseName === null) {
+    return {}
+  }
+
+  const name = { 'org.opencontainers.image.base.name': spec.baseName }
+
+  return spec.declareBaseDigest
+    ? { ...name, 'org.opencontainers.image.base.digest': spec.baseAsIndex ? base.index : base.manifest }
+    : name
+}
+
+// The index entry of an attestation that carries the image's package list.
+function publishAttestation (registry: FakeRegistry, repository: string, packages: Record<string, string>, manifest: string): Record<string, unknown> {
+  const sbom = registry.putDocument(repository, {
+    predicate: { packages: Object.entries(packages).map(([name, versionInfo]) => ({ name, versionInfo })) }
+  })
+  const attestation = registry.putDocument(repository, {
+    mediaType: OCI_MANIFEST,
+    layers: [{ digest: sbom, annotations: { 'in-toto.io/predicate-type': 'https://spdx.dev/Document' } }]
+  })
+
+  return {
+    mediaType: OCI_MANIFEST,
+    digest: attestation,
+    platform: { os: 'unknown', architecture: 'unknown' },
+    annotations: { 'vnd.docker.reference.type': 'attestation-manifest', 'vnd.docker.reference.digest': manifest }
+  }
+}
+
+function publishPlatform (registry: FakeRegistry, repository: string, spec: ImageSpec, platform: string, base: PublishedBase, layer: (specs: TarSpec[]) => Buffer): string {
+  const declared = declaredBase(spec, base)
+  const labels = spec.config.Labels as Record<string, string>
+  const firstLayer = spec.foreignBaseLayer
+    ? registry.putBlob(repository, layer([{ path: 'usr/lib/libssl.so.3', mode: 0o755, content: 'not from the base' }]))
+    : base.layer
+
+  return registry.putDocument(repository, {
+    mediaType: OCI_MANIFEST,
+    config: {
+      digest: registry.putDocument(repository, {
+        ...platformObject(platform),
+        created: spec.created,
+        config: spec.baseInLabels ? { ...spec.config, Labels: { ...labels, ...declared } } : spec.config
+      })
+    },
+    layers: [
+      { mediaType: GZIP_LAYER, digest: firstLayer },
+      ...spec.appLayers.map(specs => ({ mediaType: spec.layerMediaType, digest: registry.putBlob(repository, layer(specs)) }))
+    ],
+    annotations: {
+      'org.opencontainers.image.created': spec.created,
+      ...(spec.revision === null ? {} : { 'org.opencontainers.image.revision': spec.revision }),
+      ...(spec.baseInLabels ? {} : declared)
+    }
+  })
+}
+
 // Publishes an image and the base it declares, and returns the digest a
 // Dockerfile would pin: the index, or the manifest of a single-platform image.
 export function publish (registry: FakeRegistry, repository: string, spec: ImageSpec): string {
   const baseRepo = baseRepository(spec)
   const entries: Record<string, unknown>[] = []
   const baseEntries: Record<string, unknown>[] = []
+  const manifests: string[] = []
 
   for (const platform of spec.single ? spec.platforms.slice(0, 1) : spec.platforms) {
     const layer = (specs: TarSpec[]): Buffer => gzipLayer([...specs, { path: 'etc/platform', content: platform, mtime: 1 }])
-    const baseLayer = registry.putBlob(baseRepo, layer(spec.baseLayer))
-    const baseManifest = registry.putDocument(baseRepo, {
-      mediaType: OCI_MANIFEST,
-      config: { digest: registry.putDocument(baseRepo, { ...platformObject(platform), config: {} }) },
-      layers: [{ mediaType: GZIP_LAYER, digest: baseLayer }]
-    })
-    baseEntries.push({ mediaType: OCI_MANIFEST, digest: baseManifest, platform: platformObject(platform) })
+    const base = publishBase(registry, spec, platform, layer(spec.baseLayer), baseEntries)
+    const manifest = publishPlatform(registry, repository, spec, platform, base, layer)
 
-    const baseIndex = registry.putDocument(baseRepo, { mediaType: OCI_INDEX, manifests: [...baseEntries] })
-    const declared: Record<string, string> = {}
-
-    if (spec.baseName !== null) {
-      declared['org.opencontainers.image.base.name'] = spec.baseName
-
-      if (spec.declareBaseDigest) {
-        declared['org.opencontainers.image.base.digest'] = spec.baseAsIndex ? baseIndex : baseManifest
-      }
-    }
-
-    const annotations: Record<string, string> = {
-      'org.opencontainers.image.created': spec.created,
-      ...(spec.revision === null ? {} : { 'org.opencontainers.image.revision': spec.revision }),
-      ...(spec.baseInLabels ? {} : declared)
-    }
-    const runtime = spec.baseInLabels
-      ? { ...spec.config, Labels: { ...(spec.config.Labels as Record<string, string>), ...declared } }
-      : spec.config
-    const firstLayer = spec.foreignBaseLayer
-      ? registry.putBlob(repository, layer([{ path: 'usr/lib/libssl.so.3', mode: 0o755, content: 'not from the base' }]))
-      : baseLayer
-    const manifest = registry.putDocument(repository, {
-      mediaType: OCI_MANIFEST,
-      config: { digest: registry.putDocument(repository, { ...platformObject(platform), created: spec.created, config: runtime }) },
-      layers: [
-        { mediaType: GZIP_LAYER, digest: firstLayer },
-        ...spec.appLayers.map(specs => ({ mediaType: spec.layerMediaType, digest: registry.putBlob(repository, layer(specs)) }))
-      ],
-      annotations
-    })
-
+    manifests.push(manifest)
     entries.push({ mediaType: OCI_MANIFEST, digest: manifest, platform: platformObject(platform) })
 
     if (spec.packages !== null) {
-      const sbom = registry.putDocument(repository, {
-        predicate: { packages: Object.entries(spec.packages).map(([name, versionInfo]) => ({ name, versionInfo })) }
-      })
-      const attestation = registry.putDocument(repository, {
-        mediaType: OCI_MANIFEST,
-        layers: [{ digest: sbom, annotations: { 'in-toto.io/predicate-type': 'https://spdx.dev/Document' } }]
-      })
-
-      entries.push({
-        mediaType: OCI_MANIFEST,
-        digest: attestation,
-        platform: { os: 'unknown', architecture: 'unknown' },
-        annotations: { 'vnd.docker.reference.type': 'attestation-manifest', 'vnd.docker.reference.digest': manifest }
-      })
+      entries.push(publishAttestation(registry, repository, spec.packages, manifest))
     }
   }
 
@@ -249,7 +282,7 @@ export function publish (registry: FakeRegistry, repository: string, spec: Image
   }
 
   return spec.single
-    ? String(entries[0].digest)
+    ? manifests[0]
     : registry.putDocument(repository, { mediaType: OCI_INDEX, manifests: entries })
 }
 

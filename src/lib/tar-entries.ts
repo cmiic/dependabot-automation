@@ -320,6 +320,88 @@ function headerPath (block: Buffer): string {
   return prefix === '' ? name : `${prefix}/${name}`
 }
 
+// A global record such as a path or an owner applies to every entry after it
+// for some readers and to none for others.
+function refuseGlobalRecords (records: Map<string, Buffer>): void {
+  for (const key of records.keys()) {
+    if (!INERT_GLOBAL_RECORDS.has(key)) {
+      throw new TarError('global header that changes the entries after it')
+    }
+  }
+}
+
+// Reads a header that describes the entry after it instead of being one.
+// False when the header is an entry of its own.
+async function readExtension (reader: ByteReader, flag: string, size: number, overrides: Overrides): Promise<boolean> {
+  if (flag === 'x') {
+    applyPaxRecords(overrides, parsePaxRecords(await readMetadata(reader, size)))
+
+    return true
+  }
+
+  if (flag === 'g') {
+    // Readers disagree about whether a global header discards the extended
+    // headers read before it.
+    if (isPending(overrides)) {
+      throw new TarError('global header between an entry and its extended header')
+    }
+
+    refuseGlobalRecords(parsePaxRecords(await readMetadata(reader, size)))
+
+    return true
+  }
+
+  if (flag === 'L' || flag === 'K') {
+    nameOnce(overrides, flag === 'L' ? 'path' : 'linkTarget', decodeText(trimAtNul(await readMetadata(reader, size))))
+
+    return true
+  }
+
+  return false
+}
+
+function deviceNumbers (block: Buffer, type: TarEntryType): string {
+  return type === 'char-device' || type === 'block-device'
+    ? `${parseNumber(block, 329, 8)}:${parseNumber(block, 337, 8)}`
+    : ''
+}
+
+// Reads the content that follows the header of a regular file and returns its
+// SHA-256. Nothing follows the header of any other type.
+async function readContent (reader: ByteReader, type: TarEntryType, size: number): Promise<string> {
+  if (type !== 'file') {
+    if (size !== 0) {
+      throw new TarError(`${type} entry with content`)
+    }
+
+    return ''
+  }
+
+  const hash = createHash('sha256')
+
+  await reader.consume(size, piece => hash.update(piece))
+  await reader.consume(padding(size))
+
+  return hash.digest('hex')
+}
+
+async function readEntry (reader: ByteReader, block: Buffer, type: TarEntryType, overrides: Overrides): Promise<TarEntry> {
+  const size = overrides.size ?? parseNumber(block, 124, 12)
+
+  return {
+    sha256: await readContent(reader, type, size),
+    path: overrides.path ?? headerPath(block),
+    type,
+    mode: parseNumber(block, 100, 8) & 0o7777,
+    uid: overrides.uid ?? parseNumber(block, 108, 8),
+    gid: overrides.gid ?? parseNumber(block, 116, 8),
+    linkTarget: overrides.linkTarget ?? decodeText(fieldBytes(block, 157, 100)),
+    device: deviceNumbers(block, type),
+    size: type === 'file' ? size : 0,
+    xattrs: overrides.xattrs
+  }
+}
+
 export async function* readTarEntries (source: AsyncIterable<Uint8Array>, limits: Partial<TarLimits> = {}): AsyncGenerator<TarEntry> {
   const { maxUncompressedBytes, maxEntries } = { ...DEFAULT_LIMITS, ...limits }
   const reader = new ByteReader(source, maxUncompressedBytes)
@@ -339,37 +421,8 @@ export async function* readTarEntries (source: AsyncIterable<Uint8Array>, limits
     verifyChecksum(block)
 
     const flag = String.fromCodePoint(block[156])
-    const headerSize = parseNumber(block, 124, 12)
 
-    if (flag === 'x') {
-      applyPaxRecords(overrides, parsePaxRecords(await readMetadata(reader, headerSize)))
-      continue
-    }
-
-    if (flag === 'g') {
-      // Global records set defaults such as a comment; nothing an image layer
-      // carries a path or an owner in. Readers disagree about whether one
-      // discards the extended headers read before it.
-      if (isPending(overrides)) {
-        throw new TarError('global header between an entry and its extended header')
-      }
-
-      // A global record such as a path or an owner applies to every entry
-      // after it for some readers and to none for others.
-      for (const key of parsePaxRecords(await readMetadata(reader, headerSize)).keys()) {
-        if (!INERT_GLOBAL_RECORDS.has(key)) {
-          throw new TarError('global header that changes the entries after it')
-        }
-      }
-
-      continue
-    }
-
-    if (flag === 'L' || flag === 'K') {
-      const value = decodeText(trimAtNul(await readMetadata(reader, headerSize)))
-
-      nameOnce(overrides, flag === 'L' ? 'path' : 'linkTarget', value)
-
+    if (await readExtension(reader, flag, parseNumber(block, 124, 12), overrides)) {
       continue
     }
 
@@ -385,32 +438,7 @@ export async function* readTarEntries (source: AsyncIterable<Uint8Array>, limits
       throw new TarError('archive exceeds the entry limit')
     }
 
-    const size = overrides.size ?? headerSize
-    let sha256 = ''
-
-    if (type === 'file') {
-      const hash = createHash('sha256')
-      await reader.consume(size, piece => hash.update(piece))
-      await reader.consume(padding(size))
-      sha256 = hash.digest('hex')
-    } else if (size !== 0) {
-      throw new TarError(`${type} entry with content`)
-    }
-
-    yield {
-      path: overrides.path ?? headerPath(block),
-      type,
-      mode: parseNumber(block, 100, 8) & 0o7777,
-      uid: overrides.uid ?? parseNumber(block, 108, 8),
-      gid: overrides.gid ?? parseNumber(block, 116, 8),
-      linkTarget: overrides.linkTarget ?? decodeText(fieldBytes(block, 157, 100)),
-      device: type === 'char-device' || type === 'block-device'
-        ? `${parseNumber(block, 329, 8)}:${parseNumber(block, 337, 8)}`
-        : '',
-      size: type === 'file' ? size : 0,
-      sha256,
-      xattrs: overrides.xattrs
-    }
+    yield await readEntry(reader, block, type, overrides)
 
     overrides = noOverrides()
   }

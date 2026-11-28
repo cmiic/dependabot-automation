@@ -4978,7 +4978,7 @@ function parseWholeDays(raw, input, fallback) {
   }
   const days = /^\d+$/.test(value) ? Number.parseInt(value, 10) : Number.NaN;
   if (!Number.isSafeInteger(days)) {
-    throw new Error(`${input} must be a whole number of days, got "${value}"`);
+    throw new TypeError(`${input} must be a whole number of days, got "${value}"`);
   }
   return days;
 }
@@ -5849,6 +5849,61 @@ function headerPath(block) {
   const prefix = posix ? decodeText(fieldBytes(block, 345, 155)) : "";
   return prefix === "" ? name : `${prefix}/${name}`;
 }
+function refuseGlobalRecords(records) {
+  for (const key of records.keys()) {
+    if (!INERT_GLOBAL_RECORDS.has(key)) {
+      throw new TarError("global header that changes the entries after it");
+    }
+  }
+}
+async function readExtension(reader, flag, size, overrides) {
+  if (flag === "x") {
+    applyPaxRecords(overrides, parsePaxRecords(await readMetadata(reader, size)));
+    return true;
+  }
+  if (flag === "g") {
+    if (isPending(overrides)) {
+      throw new TarError("global header between an entry and its extended header");
+    }
+    refuseGlobalRecords(parsePaxRecords(await readMetadata(reader, size)));
+    return true;
+  }
+  if (flag === "L" || flag === "K") {
+    nameOnce(overrides, flag === "L" ? "path" : "linkTarget", decodeText(trimAtNul(await readMetadata(reader, size))));
+    return true;
+  }
+  return false;
+}
+function deviceNumbers(block, type) {
+  return type === "char-device" || type === "block-device" ? `${parseNumber(block, 329, 8)}:${parseNumber(block, 337, 8)}` : "";
+}
+async function readContent(reader, type, size) {
+  if (type !== "file") {
+    if (size !== 0) {
+      throw new TarError(`${type} entry with content`);
+    }
+    return "";
+  }
+  const hash = createHash("sha256");
+  await reader.consume(size, (piece) => hash.update(piece));
+  await reader.consume(padding(size));
+  return hash.digest("hex");
+}
+async function readEntry(reader, block, type, overrides) {
+  const size = overrides.size ?? parseNumber(block, 124, 12);
+  return {
+    sha256: await readContent(reader, type, size),
+    path: overrides.path ?? headerPath(block),
+    type,
+    mode: parseNumber(block, 100, 8) & 4095,
+    uid: overrides.uid ?? parseNumber(block, 108, 8),
+    gid: overrides.gid ?? parseNumber(block, 116, 8),
+    linkTarget: overrides.linkTarget ?? decodeText(fieldBytes(block, 157, 100)),
+    device: deviceNumbers(block, type),
+    size: type === "file" ? size : 0,
+    xattrs: overrides.xattrs
+  };
+}
 async function* readTarEntries(source, limits = {}) {
   const { maxUncompressedBytes, maxEntries } = { ...DEFAULT_LIMITS, ...limits };
   const reader = new ByteReader(source, maxUncompressedBytes);
@@ -5862,25 +5917,7 @@ async function* readTarEntries(source, limits = {}) {
     }
     verifyChecksum(block);
     const flag = String.fromCodePoint(block[156]);
-    const headerSize = parseNumber(block, 124, 12);
-    if (flag === "x") {
-      applyPaxRecords(overrides, parsePaxRecords(await readMetadata(reader, headerSize)));
-      continue;
-    }
-    if (flag === "g") {
-      if (isPending(overrides)) {
-        throw new TarError("global header between an entry and its extended header");
-      }
-      for (const key of parsePaxRecords(await readMetadata(reader, headerSize)).keys()) {
-        if (!INERT_GLOBAL_RECORDS.has(key)) {
-          throw new TarError("global header that changes the entries after it");
-        }
-      }
-      continue;
-    }
-    if (flag === "L" || flag === "K") {
-      const value = decodeText(trimAtNul(await readMetadata(reader, headerSize)));
-      nameOnce(overrides, flag === "L" ? "path" : "linkTarget", value);
+    if (await readExtension(reader, flag, parseNumber(block, 124, 12), overrides)) {
       continue;
     }
     const type = ENTRY_TYPES[flag];
@@ -5891,28 +5928,7 @@ async function* readTarEntries(source, limits = {}) {
     if (entries > maxEntries) {
       throw new TarError("archive exceeds the entry limit");
     }
-    const size = overrides.size ?? headerSize;
-    let sha256 = "";
-    if (type === "file") {
-      const hash = createHash("sha256");
-      await reader.consume(size, (piece) => hash.update(piece));
-      await reader.consume(padding(size));
-      sha256 = hash.digest("hex");
-    } else if (size !== 0) {
-      throw new TarError(`${type} entry with content`);
-    }
-    yield {
-      path: overrides.path ?? headerPath(block),
-      type,
-      mode: parseNumber(block, 100, 8) & 4095,
-      uid: overrides.uid ?? parseNumber(block, 108, 8),
-      gid: overrides.gid ?? parseNumber(block, 116, 8),
-      linkTarget: overrides.linkTarget ?? decodeText(fieldBytes(block, 157, 100)),
-      device: type === "char-device" || type === "block-device" ? `${parseNumber(block, 329, 8)}:${parseNumber(block, 337, 8)}` : "",
-      size: type === "file" ? size : 0,
-      sha256,
-      xattrs: overrides.xattrs
-    };
+    yield await readEntry(reader, block, type, overrides);
     overrides = noOverrides();
   }
 }
@@ -5976,7 +5992,8 @@ function stableStringify(value) {
   if (record === null) {
     return JSON.stringify(value) ?? "null";
   }
-  return `{${Object.keys(record).sort(compareStrings).map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`).join(",")}}`;
+  const members = Object.keys(record).sort(compareStrings).map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`);
+  return `{${members.join(",")}}`;
 }
 function platformKey(platform) {
   const record = asRecord(platform);
@@ -5985,7 +6002,8 @@ function platformKey(platform) {
   }
   const variant = asString(record.variant);
   const osVersion = asString(record["os.version"]);
-  return `${asString(record.os) ?? "unknown"}/${asString(record.architecture) ?? "unknown"}${variant ? `/${variant}` : ""}${osVersion ? `@${osVersion}` : ""}`;
+  const name = [asString(record.os) ?? "unknown", asString(record.architecture) ?? "unknown", ...variant === null ? [] : [variant]].join("/");
+  return osVersion === null ? name : `${name}@${osVersion}`;
 }
 function listPlatforms(top) {
   const list = { single: false, platforms: /* @__PURE__ */ new Map(), attestations: /* @__PURE__ */ new Map(), duplicates: [] };
@@ -6222,8 +6240,12 @@ async function comparePlatform({ registry, repository, trusted, evidence, platfo
   }
   const oldBase = declaredBase(oldImage);
   const newBase = declaredBase(newImage);
-  if (typeof oldBase === "string" || typeof newBase === "string") {
-    fail("base-declared", typeof newBase === "string" ? `new image ${newBase}` : `old image ${oldBase}`);
+  if (typeof newBase === "string") {
+    fail("base-declared", `new image ${newBase}`);
+    return;
+  }
+  if (typeof oldBase === "string") {
+    fail("base-declared", `old image ${oldBase}`);
     return;
   }
   platform.baseName = newBase.name;
@@ -6367,7 +6389,7 @@ async function collectRebuildEvidence({ change, trusted, registry }) {
   return evidence;
 }
 function inlineCode(value, maxLength = 120) {
-  const text = String(value ?? "").replaceAll(new RegExp("\\p{Cs}", "gu"), (char) => `\\x${((char.codePointAt(0) ?? 0) & 255).toString(16)}`).replaceAll(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").replaceAll("`", "'").replaceAll(/[|@<>]/g, " ").replaceAll(/\s+/g, " ").trim();
+  const text = (value ?? "").replaceAll(new RegExp("\\p{Cs}", "gu"), (char) => String.raw`\x` + ((char.codePointAt(0) ?? 0) & 255).toString(16)).replaceAll(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").replaceAll("`", "'").replaceAll(/[|@<>]/g, " ").replaceAll(/\s+/g, " ").trim();
   const shown = text.length > maxLength ? `${text.slice(0, maxLength)}\u2026` : text;
   return `\`${shown === "" ? "(empty)" : shown}\``;
 }
@@ -6397,64 +6419,89 @@ function verdict(evidence) {
   }
   return evidence.verified ? "verified rebuild" : "not verified";
 }
-function renderOne(evidence) {
-  const digest = (value) => inlineCode(shortDigest(value));
-  const lines = [
-    `**${inlineCode(evidence.image)}** ${digest(evidence.fromDigest)} \u2192 ${digest(evidence.toDigest)}: ${verdict(evidence)}`,
-    ""
-  ];
-  if (evidence.unavailable !== null) {
-    lines.push(`- No comparison was made: ${inlineCode(evidence.unavailable, 200)}`);
-  }
+function renderDigest(value) {
+  return inlineCode(shortDigest(value));
+}
+function renderFindings(evidence) {
+  const lines = evidence.unavailable === null ? [] : [`- No comparison was made: ${inlineCode(evidence.unavailable, 200)}`];
   for (const failure of groupFailures(evidence.failures)) {
     const where = failure.platforms.length === 0 ? "" : ` on ${listed(failure.platforms, 12)}`;
     lines.push(`- Failed ${inlineCode(failure.criterion)}${where}: ${inlineCode(failure.detail, 200)}`);
   }
-  const primary = primaryPlatform(evidence);
-  if (primary === void 0) {
-    return lines;
+  return lines;
+}
+function renderBase(evidence, primary) {
+  if (primary.baseName === null) {
+    return [];
   }
+  let current = "";
+  if (evidence.baseCurrent !== null) {
+    current = evidence.baseCurrent ? "; the base tag serves the new digest" : "; the base tag no longer serves the new digest";
+  }
+  return [`- Base ${inlineCode(primary.baseName)}: ${changed(primary.oldBaseDigest, primary.newBaseDigest, renderDigest)}${current}`];
+}
+function renderContent(evidence) {
   const compared = evidence.platforms.filter((platform) => platform.contentCompared);
   const bookkeeping = [...new Set(evidence.platforms.flatMap((platform) => platform.bookkeepingPaths))].sort(compareStrings);
   const others = [...new Set(evidence.platforms.flatMap((platform) => platform.otherPaths))].sort(compareStrings);
-  lines.push(
-    `- Built (${inlineCode(primary.platform)}): ${changed(primary.oldCreated, primary.newCreated)}`,
-    `- Source revision, as the image states it: ${changed(primary.oldRevision, primary.newRevision)}`
-  );
-  if (primary.baseName !== null) {
-    const current = evidence.baseCurrent === null ? "" : `; the base tag ${evidence.baseCurrent ? "serves" : "no longer serves"} the new digest`;
-    lines.push(`- Base ${inlineCode(primary.baseName)}: ${changed(primary.oldBaseDigest, primary.newBaseDigest, digest)}${current}`);
-  }
-  if (compared.length > 0) {
+  const lines = [];
+  if (compared.length === 0) {
+    lines.push("- Files above the base were not compared.");
+  } else {
+    const identical = compared.reduce((sum, platform) => sum + platform.identicalEntries, 0);
     lines.push(
-      `- Files above the base, compared on ${listed(compared.map((platform) => platform.platform), 12)}: ${compared.reduce((sum, platform) => sum + platform.identicalEntries, 0)} identical entries in rebuilt layers`,
+      `- Files above the base, compared on ${listed(compared.map((platform) => platform.platform), 12)}: ${identical} identical entries in rebuilt layers`,
       `- Package-manager bookkeeping that differs: ${bookkeeping.length === 0 ? "none" : listed(bookkeeping, MAX_LISTED_PATHS)}`
     );
-  } else {
-    lines.push("- Files above the base were not compared.");
   }
   if (others.length > 0) {
     lines.push(`- Other paths that differ: ${listed(others, MAX_LISTED_PATHS)}`);
   }
-  if (evidence.packageChanges !== null) {
-    const shown = evidence.packageChanges.slice(0, MAX_LISTED_PACKAGES);
-    const more = evidence.packageChanges.length - shown.length;
-    lines.push(
-      `- Package changes on ${inlineCode(evidence.packagePlatform)}, from the SBOM the image carries (unsigned, the publisher's own claim):${shown.length === 0 ? " none" : ""}`,
-      ...shown.map((change) => `  - ${inlineCode(change.name)}: ${inlineCode(change.from)} \u2192 ${inlineCode(change.to)}`),
-      ...more > 0 ? [`  - and ${more} more`] : []
-    );
-  }
   return lines;
+}
+function renderPackages(evidence) {
+  if (evidence.packageChanges === null) {
+    return [];
+  }
+  const shown = evidence.packageChanges.slice(0, MAX_LISTED_PACKAGES);
+  const more = evidence.packageChanges.length - shown.length;
+  return [
+    `- Package changes on ${inlineCode(evidence.packagePlatform)}, from the SBOM the image carries (unsigned, the publisher's own claim):${shown.length === 0 ? " none" : ""}`,
+    ...shown.map((change) => `  - ${inlineCode(change.name)}: ${inlineCode(change.from)} \u2192 ${inlineCode(change.to)}`),
+    ...more > 0 ? [`  - and ${more} more`] : []
+  ];
+}
+function renderOne(evidence) {
+  const lines = [
+    `**${inlineCode(evidence.image)}** ${renderDigest(evidence.fromDigest)} \u2192 ${renderDigest(evidence.toDigest)}: ${verdict(evidence)}`,
+    "",
+    ...renderFindings(evidence)
+  ];
+  const primary = primaryPlatform(evidence);
+  if (primary === void 0) {
+    return lines;
+  }
+  return [
+    ...lines,
+    `- Built (${inlineCode(primary.platform)}): ${changed(primary.oldCreated, primary.newCreated)}`,
+    `- Source revision, as the image states it: ${changed(primary.oldRevision, primary.newRevision)}`,
+    ...renderBase(evidence, primary),
+    ...renderContent(evidence),
+    ...renderPackages(evidence)
+  ];
 }
 function plainText(value, maxLength = 200) {
   return inlineCode(value, maxLength).slice(1, -1);
+}
+function summarizeFailure(failure) {
+  const where = failure.platforms.length === 0 ? "" : ` on ${failure.platforms.map((platform) => plainText(platform)).join(", ")}`;
+  return `  failed ${failure.criterion}${where}: ${plainText(failure.detail)}`;
 }
 function summarizeEvidence(evidence) {
   return evidence.flatMap((item) => [
     `- ${plainText(item.image)}: ${verdict(item)}`,
     ...item.unavailable === null ? [] : [`  no comparison was made: ${plainText(item.unavailable)}`],
-    ...groupFailures(item.failures).map((failure) => `  failed ${failure.criterion}${failure.platforms.length === 0 ? "" : ` on ${failure.platforms.map((platform) => plainText(platform)).join(", ")}`}: ${plainText(failure.detail)}`)
+    ...groupFailures(item.failures).map((failure) => summarizeFailure(failure))
   ]);
 }
 function renderEvidence(evidence, notes = []) {
@@ -6550,12 +6597,20 @@ var REDIRECT_STATUSES = /* @__PURE__ */ new Set([301, 302, 303, 307, 308]);
 var MAX_REDIRECTS = 3;
 var DIGEST3 = /^sha256:[0-9a-f]{64}$/;
 var TAG2 = /^\w[\w.-]{0,127}$/;
-var REPOSITORY_PATH = /^[a-z0-9]+(?:[._-]+[a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-]+[a-z0-9]+)*)*$/;
+var PATH_COMPONENT = /^[a-z0-9]+(?:[._-]+[a-z0-9]+)*$/;
 function describeFailure(error) {
   if (error instanceof Error) {
     return error.name === "TimeoutError" || error.name === "AbortError" ? "timed out" : error.message;
   }
   return String(error);
+}
+function redirectTarget(host, from, location) {
+  const next = new URL(location, from);
+  const allowedHost = next.hostname === host.api || host.redirectSuffixes.some((suffix) => next.hostname.endsWith(suffix));
+  if (next.protocol !== "https:" || next.port !== "" || next.username !== "" || next.password !== "" || !allowedHost) {
+    throw new RegistryError(`redirect outside the registry refused: ${next.protocol}//${next.host}`);
+  }
+  return next;
 }
 var RegistryReader = class {
   limits;
@@ -6573,7 +6628,7 @@ var RegistryReader = class {
     if (!Object.hasOwn(REGISTRIES, domain)) {
       throw new RegistryError(`registry not supported: ${domain}`);
     }
-    if (!REPOSITORY_PATH.test(path6)) {
+    if (!path6.split("/").every((component) => PATH_COMPONENT.test(component))) {
       throw new RegistryError(`invalid repository name: ${repository}`);
     }
     return { host: REGISTRIES[domain], path: path6 };
@@ -6612,47 +6667,39 @@ var RegistryReader = class {
     this.tokens.set(path6, token2);
     return token2;
   }
+  // One request. The bearer token goes to the API host and nowhere else.
+  async attempt(host, path6, url, init) {
+    const headers = init.accept ? { accept: init.accept } : {};
+    if (url.hostname === host.api) {
+      headers.authorization = `Bearer ${await this.token(host, path6)}`;
+    }
+    return this.send(url, { method: init.method ?? "GET", headers, redirect: "manual", signal: init.signal });
+  }
   // Follows redirects by hand: each hop is checked against the registry's own
-  // hosts, and the bearer token never leaves the API host.
+  // hosts.
   async request(repository, resource, init) {
     const { host, path: path6 } = this.locate(repository);
     let url = new URL(`https://${host.api}/v2/${path6}/${resource}`);
-    let refreshed = false;
-    for (let hop = 0; ; hop += 1) {
-      const headers = {};
-      if (init.accept) {
-        headers.accept = init.accept;
-      }
-      if (url.hostname === host.api) {
-        headers.authorization = `Bearer ${await this.token(host, path6)}`;
-      }
-      const response = await this.send(url, { method: init.method ?? "GET", headers, redirect: "manual", signal: init.signal });
-      if (response.status === 401 && url.hostname === host.api && !refreshed) {
-        await response.body?.cancel();
-        this.tokens.delete(path6);
-        refreshed = true;
-        hop -= 1;
-        continue;
-      }
-      if (!REDIRECT_STATUSES.has(response.status)) {
-        if (!response.ok) {
-          await response.body?.cancel();
-          throw new RegistryError(response.status === 429 ? `rate limited by the registry while reading ${repository}; a later re-run can succeed` : `${resource.split("/")[0]} request for ${repository} failed with status ${response.status}`);
-        }
-        return response;
-      }
+    let response = await this.attempt(host, path6, url, init);
+    if (response.status === 401) {
+      await response.body?.cancel();
+      this.tokens.delete(path6);
+      response = await this.attempt(host, path6, url, init);
+    }
+    for (let hop = 0; REDIRECT_STATUSES.has(response.status); hop += 1) {
       await response.body?.cancel();
       const location = response.headers.get("location");
       if (hop >= MAX_REDIRECTS || !location) {
         throw new RegistryError(`too many redirects for ${repository}`);
       }
-      const next = new URL(location, url);
-      const allowedHost = next.hostname === host.api || host.redirectSuffixes.some((suffix) => next.hostname.endsWith(suffix));
-      if (next.protocol !== "https:" || next.port !== "" || next.username !== "" || next.password !== "" || !allowedHost) {
-        throw new RegistryError(`redirect outside the registry refused: ${next.protocol}//${next.host}`);
-      }
-      url = next;
+      url = redirectTarget(host, url, location);
+      response = await this.attempt(host, path6, url, init);
     }
+    if (response.ok) {
+      return response;
+    }
+    await response.body?.cancel();
+    throw new RegistryError(response.status === 429 ? `rate limited by the registry while reading ${repository}; a later re-run can succeed` : `${resource.split("/")[0]} request for ${repository} failed with status ${response.status}`);
   }
   count(bytes, limit, seen) {
     this.totalBytes += bytes;
