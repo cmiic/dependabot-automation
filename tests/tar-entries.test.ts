@@ -135,6 +135,19 @@ test('readTarEntries keeps names apart that differ only in bytes a decoder would
   assert.equal(entries[0].path.length, 'entrypoint.sh'.length + 1)
 })
 
+test('readTarEntries keeps attribute names apart that are not UTF-8', async () => {
+  const attribute = (last: number): TarSpec => {
+    const body = Buffer.concat([Buffer.from(' SCHILY.xattr.user.review'), Buffer.from([last]), Buffer.from('=v\n')])
+
+    return { path: 'x', flag: 'x', content: Buffer.concat([Buffer.from(String(body.length + 2)), body]) }
+  }
+  const [first] = await read(tarArchive([attribute(0xfe), { path: 'a' }]))
+  const [second] = await read(tarArchive([attribute(0xff), { path: 'a' }]))
+
+  assert.equal(Object.keys(first.xattrs).length, 1)
+  assert.notDeepEqual(Object.keys(first.xattrs), Object.keys(second.xattrs))
+})
+
 test('readTarEntries refuses an entry that tar readers would extract differently', async () => {
   const pax = { path: 'x', flag: 'x', content: '12 uid=1000\n' }
 

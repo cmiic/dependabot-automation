@@ -325,7 +325,8 @@ test('verified-rebuild mode needs the base image in trusted-images', async (t) =
 
   assert.equal(run.payload.status, 'rejected')
   assert.match(run.comment, /Failed `base-declared` on `linux\/amd64`, `linux\/arm64\/v8`: `base image docker\.io\/library\/debian is not in trusted-images`/)
-  assert.equal(run.registryRequests.some(request => request.includes('/blobs/sha256:') && request.includes('library/debian')), false)
+  // Nothing at all is asked of the repository that is not trusted.
+  assert.equal(run.registryRequests.some(request => request.includes('library/debian') || request.includes('library%2Fdebian')), false)
 })
 
 test('an unknown mode or a malformed number of days fails the run before anything is evaluated', async (t) => {

@@ -5778,7 +5778,7 @@ function parsePaxRecords(data) {
     if (equals === -1) {
       throw new TarError("invalid pax record");
     }
-    records.set(record.subarray(0, equals).toString("utf8"), record.subarray(equals + 1));
+    records.set(decodeText(record.subarray(0, equals)), record.subarray(equals + 1));
     position += length;
   }
   return records;
@@ -6105,6 +6105,10 @@ function isInertEntry(entry) {
 function linksIntoBookkeeping(path6, entries) {
   return !isBookkeepingPath(path6) && entries.some((entry) => entry.type === "hardlink" && (extractionPath(entry.linkTarget) === null || isBookkeepingPath(entry.linkTarget)));
 }
+function isBelowSymlink(path6, symlinks) {
+  const segments = (extractionPath(path6) ?? path6).split("/");
+  return segments.slice(1).some((_segment, index) => symlinks.has(segments.slice(0, index + 1).join("/")));
+}
 function entrySignature(entry) {
   return stableStringify([entry.type, entry.mode, entry.uid, entry.gid, entry.linkTarget, entry.device, entry.size, entry.sha256, entry.xattrs]);
 }
@@ -6120,7 +6124,12 @@ function groupByPath(entries) {
   }
   return groups;
 }
-function compareLayerEntries(oldEntries, newEntries) {
+function compareLayerEntries(oldEntries, newEntries, symlinks = /* @__PURE__ */ new Set()) {
+  for (const entry of [...oldEntries, ...newEntries]) {
+    if (entry.type === "symlink") {
+      symlinks.add(extractionPath(entry.path) ?? entry.path);
+    }
+  }
   const before = groupByPath(oldEntries);
   const after = groupByPath(newEntries);
   const comparison = { identical: 0, bookkeeping: [], violations: [], reordered: null };
@@ -6132,7 +6141,7 @@ function compareLayerEntries(oldEntries, newEntries) {
       comparison.violations.push(path6);
     } else if (same) {
       comparison.identical += oldGroup.length;
-    } else if (isBookkeepingPath(path6) && [...oldGroup, ...newGroup].every((entry) => isInertEntry(entry))) {
+    } else if (isBookkeepingPath(path6) && !isBelowSymlink(path6, symlinks) && [...oldGroup, ...newGroup].every((entry) => isInertEntry(entry))) {
       comparison.bookkeeping.push(path6);
     } else {
       comparison.violations.push(path6);
@@ -6172,6 +6181,7 @@ async function fetchSbom(registry, repository, list, platform) {
   return typeof digest === "string" ? registry.getJson(repository, digest, MAX_SBOM_BYTES) : null;
 }
 async function compareContent({ registry, repository, oldLayers, newLayers, platform }) {
+  const symlinks = /* @__PURE__ */ new Set();
   let reordered = null;
   for (const [index, oldLayer] of oldLayers.entries()) {
     const newLayer = newLayers[index];
@@ -6181,7 +6191,8 @@ async function compareContent({ registry, repository, oldLayers, newLayers, plat
     const oldEntries = await readGzipLayerEntries(registry.streamBlob(repository, oldLayer.digest));
     const comparison = compareLayerEntries(
       oldEntries,
-      oldLayer.digest === newLayer.digest ? oldEntries : await readGzipLayerEntries(registry.streamBlob(repository, newLayer.digest))
+      oldLayer.digest === newLayer.digest ? oldEntries : await readGzipLayerEntries(registry.streamBlob(repository, newLayer.digest)),
+      symlinks
     );
     platform.identicalEntries += oldLayer.digest === newLayer.digest ? 0 : comparison.identical;
     platform.bookkeepingPaths.push(...comparison.bookkeeping);
@@ -6263,15 +6274,15 @@ function newPlatformEvidence(platform, oldImage, newImage) {
 function primaryPlatform(evidence) {
   return evidence.platforms.find((platform) => platform.platform === PREFERRED_PLATFORM) ?? evidence.platforms[0];
 }
-async function addInformation({ registry, repository, evidence, oldList, newList }) {
+async function addInformation({ registry, repository, trusted, evidence, oldList, newList }) {
   const primary = primaryPlatform(evidence);
   if (primary === void 0) {
     return;
   }
   try {
     const base = primary.baseName === null ? null : parseImageReference(primary.baseName);
-    if (base?.tag && primary.newBaseDigest !== null) {
-      const baseRepository = normalizeImageName(base.name);
+    const baseRepository = base === null ? null : normalizeImageName(base.name);
+    if (base?.tag && baseRepository !== null && primary.newBaseDigest !== null && isTrustedImage(baseRepository, trusted)) {
       const current = await registry.resolveTag(baseRepository, base.tag);
       const served = current === primary.newBaseDigest || [...listPlatforms(await registry.getManifest(baseRepository, current)).platforms.values()].includes(primary.newBaseDigest);
       evidence.baseCurrent = served;
@@ -6324,7 +6335,7 @@ async function gatherEvidence({ change, trusted, registry, evidence }) {
     evidence.platforms.push(platform);
     await comparePlatform({ registry, repository, trusted, evidence, platform, oldImage, newImage });
   }
-  await addInformation({ registry, repository, evidence, oldList, newList });
+  await addInformation({ registry, repository, trusted, evidence, oldList, newList });
 }
 async function collectRebuildEvidence({ change, trusted, registry }) {
   const evidence = {

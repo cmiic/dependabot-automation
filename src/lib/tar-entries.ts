@@ -211,7 +211,7 @@ function parsePaxRecords (data: Buffer): Map<string, Buffer> {
       throw new TarError('invalid pax record')
     }
 
-    records.set(record.subarray(0, equals).toString('utf8'), record.subarray(equals + 1))
+    records.set(decodeText(record.subarray(0, equals)), record.subarray(equals + 1))
     position += length
   }
 

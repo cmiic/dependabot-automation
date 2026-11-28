@@ -367,6 +367,22 @@ test('compareLayerEntries refuses a hard link from outside the bookkeeping into 
   assert.deepEqual(compareLayerEntries([link('var/log/b', 'var/log/a')], [link('var/log/b', 'var/log/a')]).violations, [])
 })
 
+test('compareLayerEntries does not take a file below a symbolic link for bookkeeping', () => {
+  const symlink = entry('var/log/app', { type: 'symlink', linkTarget: '../../usr/local/lib', size: 0, sha256: '' })
+  const script = (sha256: string): TarEntry => entry('var/log/app/startup.js', { sha256 })
+
+  // Extracted, this is usr/local/lib/startup.js.
+  assert.deepEqual(compareLayerEntries([symlink, script('a')], [symlink, script('b')]).violations, ['var/log/app/startup.js'])
+  // The link can come from a layer below, old or new.
+  const seen = new Set<string>()
+  assert.deepEqual(compareLayerEntries([symlink], [symlink], seen).violations, [])
+  assert.deepEqual(compareLayerEntries([script('a')], [script('b')], seen).violations, ['var/log/app/startup.js'])
+  assert.deepEqual(compareLayerEntries([], [entry('./var/', { type: 'symlink', linkTarget: 'usr', size: 0, sha256: '' })], seen).violations, ['./var/'])
+  assert.deepEqual(compareLayerEntries([entry('var/log/dpkg.log')], [entry('var/log/dpkg.log', { sha256: 'b' })], seen).violations, ['var/log/dpkg.log'])
+  // A link beside the file, or one that is the file, changes nothing for it.
+  assert.deepEqual(compareLayerEntries([script('a')], [script('b')], new Set(['var/log/other', 'var/log/app/startup.js'])).bookkeeping, ['var/log/app/startup.js'])
+})
+
 test('isBookkeepingPath accepts the listed files and trees and nothing near them', () => {
   for (const path of ['etc/shadow', './etc/shadow', '/etc/shadow-', 'etc/ld.so.cache', 'var/lib/dpkg/status', 'var/lib/dpkg/status-old', 'var/cache/ldconfig/aux-cache', 'var/cache/debconf/tmp.ci/', 'var/log/apt/term.log']) {
     assert.equal(isBookkeepingPath(path), true, path)

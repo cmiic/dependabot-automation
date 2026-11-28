@@ -365,6 +365,14 @@ function linksIntoBookkeeping (path: string, entries: TarEntry[]): boolean {
     && (extractionPath(entry.linkTarget) === null || isBookkeepingPath(entry.linkTarget)))
 }
 
+// A file below a symbolic link is written where the link leads, which need
+// not be bookkeeping at all.
+function isBelowSymlink (path: string, symlinks: Set<string>): boolean {
+  const segments = (extractionPath(path) ?? path).split('/')
+
+  return segments.slice(1).some((_segment, index) => symlinks.has(segments.slice(0, index + 1).join('/')))
+}
+
 function entrySignature (entry: TarEntry): string {
   return stableStringify([entry.type, entry.mode, entry.uid, entry.gid, entry.linkTarget, entry.device, entry.size, entry.sha256, entry.xattrs])
 }
@@ -385,7 +393,16 @@ function groupByPath (entries: TarEntry[]): Map<string, TarEntry[]> {
   return groups
 }
 
-export function compareLayerEntries (oldEntries: TarEntry[], newEntries: TarEntry[]): LayerComparison {
+// `symlinks` collects the symbolic links seen so far and is handed on from one
+// layer to the next above it. Those of the base are not in it: the base is
+// taken on trust as a whole.
+export function compareLayerEntries (oldEntries: TarEntry[], newEntries: TarEntry[], symlinks = new Set<string>()): LayerComparison {
+  for (const entry of [...oldEntries, ...newEntries]) {
+    if (entry.type === 'symlink') {
+      symlinks.add(extractionPath(entry.path) ?? entry.path)
+    }
+  }
+
   const before = groupByPath(oldEntries)
   const after = groupByPath(newEntries)
   const comparison: LayerComparison = { identical: 0, bookkeeping: [], violations: [], reordered: null }
@@ -400,7 +417,7 @@ export function compareLayerEntries (oldEntries: TarEntry[], newEntries: TarEntr
       comparison.violations.push(path)
     } else if (same) {
       comparison.identical += oldGroup.length
-    } else if (isBookkeepingPath(path) && [...oldGroup, ...newGroup].every(entry => isInertEntry(entry))) {
+    } else if (isBookkeepingPath(path) && !isBelowSymlink(path, symlinks) && [...oldGroup, ...newGroup].every(entry => isInertEntry(entry))) {
       comparison.bookkeeping.push(path)
     } else {
       comparison.violations.push(path)
@@ -468,6 +485,7 @@ async function compareContent ({ registry, repository, oldLayers, newLayers, pla
   newLayers: LayerDescriptor[]
   platform: PlatformEvidence
 }): Promise<string | null> {
+  const symlinks = new Set<string>()
   let reordered: string | null = null
 
   for (const [index, oldLayer] of oldLayers.entries()) {
@@ -482,7 +500,8 @@ async function compareContent ({ registry, repository, oldLayers, newLayers, pla
     const oldEntries = await readGzipLayerEntries(registry.streamBlob(repository, oldLayer.digest))
     const comparison = compareLayerEntries(
       oldEntries,
-      oldLayer.digest === newLayer.digest ? oldEntries : await readGzipLayerEntries(registry.streamBlob(repository, newLayer.digest))
+      oldLayer.digest === newLayer.digest ? oldEntries : await readGzipLayerEntries(registry.streamBlob(repository, newLayer.digest)),
+      symlinks
     )
 
     platform.identicalEntries += oldLayer.digest === newLayer.digest ? 0 : comparison.identical
@@ -605,9 +624,10 @@ function primaryPlatform (evidence: RebuildEvidence): PlatformEvidence | undefin
 
 // Context for a reviewer, never a criterion: a failure here leaves a gap in
 // the comment and nothing else.
-async function addInformation ({ registry, repository, evidence, oldList, newList }: {
+async function addInformation ({ registry, repository, trusted, evidence, oldList, newList }: {
   registry: ImageRegistry
   repository: string
+  trusted: TrustedImages
   evidence: RebuildEvidence
   oldList: PlatformList
   newList: PlatformList
@@ -621,8 +641,10 @@ async function addInformation ({ registry, repository, evidence, oldList, newLis
   try {
     const base = primary.baseName === null ? null : parseImageReference(primary.baseName)
 
-    if (base?.tag && primary.newBaseDigest !== null) {
-      const baseRepository = normalizeImageName(base.name)
+    const baseRepository = base === null ? null : normalizeImageName(base.name)
+
+    // Nothing is asked of a repository that is not trusted, not even this.
+    if (base?.tag && baseRepository !== null && primary.newBaseDigest !== null && isTrustedImage(baseRepository, trusted)) {
       const current = await registry.resolveTag(baseRepository, base.tag)
       const served = current === primary.newBaseDigest
         || [...listPlatforms(await registry.getManifest(baseRepository, current)).platforms.values()].includes(primary.newBaseDigest)
@@ -694,7 +716,7 @@ async function gatherEvidence ({ change, trusted, registry, evidence }: {
     await comparePlatform({ registry, repository, trusted, evidence, platform, oldImage, newImage })
   }
 
-  await addInformation({ registry, repository, evidence, oldList, newList })
+  await addInformation({ registry, repository, trusted, evidence, oldList, newList })
 }
 
 export async function collectRebuildEvidence ({ change, trusted, registry }: {
