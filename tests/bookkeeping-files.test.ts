@@ -43,13 +43,13 @@ test('sameLibraryCache allows another glibc version in the last line and nothing
   assert.equal(sameLibraryCache(libraryCache(before), libraryCache(after)), true)
   assert.equal(sameLibraryCache(libraryCache(before), libraryCache(longer)), true)
   // s390x writes its cache the other way round.
-  assert.equal(sameLibraryCache(libraryCache({ ...before, bigEndian: true }), libraryCache({ ...after, bigEndian: true })), true)
+  assert.equal(sameLibraryCache(libraryCache({ ...before, byteOrder: 'BE' }), libraryCache({ ...after, byteOrder: 'BE' })), true)
 
   const payload = { 'libssl.so.3': '/var/log/apt/libssl.so.3' }
   const changes: Array<[string, Buffer]> = [
     ['a library that resolves to another file', libraryCache({ ...after, libraries: payload })],
     ['a library more', libraryCache({ ...after, libraries: { 'libssl.so.3': '/usr/lib/x86_64-linux-gnu/libssl.so.3', 'libz.so.1': '/usr/lib/libz.so.1' } })],
-    ['another byte order', libraryCache({ ...after, bigEndian: true })],
+    ['another byte order', libraryCache({ ...after, byteOrder: 'BE' })],
     ['bytes after the last line', libraryCache({ ...after, trailing: '\0/var/log/apt/libssl.so.3\0' })],
     ['no last line at all', libraryCache({ ...after, withoutExtensions: true })],
     ['something that is not a cache', Buffer.from('not a cache')],
