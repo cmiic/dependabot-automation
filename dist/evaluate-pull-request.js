@@ -5635,6 +5635,60 @@ var GitHubClient = class {
   }
 };
 
+// src/lib/bookkeeping-files.ts
+var SHADOW_LAST_CHANGE = 2;
+var DAYS = /^\d*$/;
+function sameShadowAccounts(before, after) {
+  const oldLines = before.toString("latin1").split("\n");
+  const newLines = after.toString("latin1").split("\n");
+  return oldLines.length === newLines.length && oldLines.every((line, index) => {
+    const oldFields = line.split(":");
+    const newFields = newLines[index].split(":");
+    return oldFields.length === newFields.length && oldFields.every((field, position) => field === newFields[position] || position === SHADOW_LAST_CHANGE && DAYS.test(field) && DAYS.test(newFields[position]));
+  });
+}
+var CACHE_MAGIC = Buffer.from("glibc-ld.so.cache1.1", "latin1");
+var CACHE_HEADER_BYTES = 48;
+var EXTENSION_OFFSET_FIELD = 32;
+var EXTENSION_MAGIC = 3936625012;
+var SECTION_BYTES = 16;
+var MAX_SECTIONS = 16;
+var GENERATOR_TAG = 0;
+function locateGeneratorWith(cache, read) {
+  const directory = read(EXTENSION_OFFSET_FIELD);
+  if (directory < CACHE_HEADER_BYTES || directory + 8 > cache.length || read(directory) !== EXTENSION_MAGIC) {
+    return null;
+  }
+  const count = read(directory + 4);
+  const end = directory + 8 + count * SECTION_BYTES;
+  if (count > MAX_SECTIONS || end > cache.length) {
+    return null;
+  }
+  const generators = [];
+  for (let section = directory + 8; section < end; section += SECTION_BYTES) {
+    if (read(section) === GENERATOR_TAG && read(section + 8) >= end && read(section + 8) + read(section + 12) === cache.length) {
+      generators.push({ start: read(section + 8), sizeField: section + 12 });
+    }
+  }
+  return generators.length === 1 ? generators[0] : null;
+}
+function locateGenerator(cache) {
+  if (cache.length < CACHE_HEADER_BYTES || !cache.subarray(0, CACHE_MAGIC.length).equals(CACHE_MAGIC)) {
+    return null;
+  }
+  return locateGeneratorWith(cache, (offset) => cache.readUInt32LE(offset)) ?? locateGeneratorWith(cache, (offset) => cache.readUInt32BE(offset));
+}
+function withoutGenerator(cache, generator) {
+  const copy = Buffer.from(cache.subarray(0, generator.start));
+  copy.fill(0, generator.sizeField, generator.sizeField + 4);
+  return copy;
+}
+function sameLibraryCache(before, after) {
+  const oldGenerator = locateGenerator(before);
+  const newGenerator = locateGenerator(after);
+  return oldGenerator !== null && newGenerator !== null && oldGenerator.start === newGenerator.start && oldGenerator.sizeField === newGenerator.sizeField && withoutGenerator(before, oldGenerator).equals(withoutGenerator(after, newGenerator));
+}
+
 // src/lib/tar-entries.ts
 import { createHash } from "node:crypto";
 import { Readable, pipeline } from "node:stream";
@@ -5877,23 +5931,28 @@ async function readExtension(reader, flag, size, overrides) {
 function deviceNumbers(block, type) {
   return type === "char-device" || type === "block-device" ? `${parseNumber(block, 329, 8)}:${parseNumber(block, 337, 8)}` : "";
 }
-async function readContent(reader, type, size) {
+async function readContent(reader, type, size, keep) {
   if (type !== "file") {
     if (size !== 0) {
       throw new TarError(`${type} entry with content`);
     }
-    return "";
+    return { sha256: "" };
   }
   const hash = createHash("sha256");
-  await reader.consume(size, (piece) => hash.update(piece));
+  const kept = keep && size <= MAX_METADATA_BYTES ? [] : null;
+  await reader.consume(size, (piece) => {
+    hash.update(piece);
+    kept?.push(Uint8Array.from(piece));
+  });
   await reader.consume(padding(size));
-  return hash.digest("hex");
+  return kept === null ? { sha256: hash.digest("hex") } : { sha256: hash.digest("hex"), content: Buffer.concat(kept) };
 }
-async function readEntry(reader, block, type, overrides) {
+async function readEntry(reader, block, type, overrides, keep) {
   const size = overrides.size ?? parseNumber(block, 124, 12);
+  const path6 = overrides.path ?? headerPath(block);
   return {
-    sha256: await readContent(reader, type, size),
-    path: overrides.path ?? headerPath(block),
+    ...await readContent(reader, type, size, keep(path6)),
+    path: path6,
     type,
     mode: parseNumber(block, 100, 8) & 4095,
     uid: overrides.uid ?? parseNumber(block, 108, 8),
@@ -5904,7 +5963,7 @@ async function readEntry(reader, block, type, overrides) {
     xattrs: overrides.xattrs
   };
 }
-async function* readTarEntries(source, limits = {}) {
+async function* readTarEntries(source, limits = {}, keep = () => false) {
   const { maxUncompressedBytes, maxEntries } = { ...DEFAULT_LIMITS, ...limits };
   const reader = new ByteReader(source, maxUncompressedBytes);
   let overrides = noOverrides();
@@ -5928,18 +5987,18 @@ async function* readTarEntries(source, limits = {}) {
     if (entries > maxEntries) {
       throw new TarError("archive exceeds the entry limit");
     }
-    yield await readEntry(reader, block, type, overrides);
+    yield await readEntry(reader, block, type, overrides, keep);
     overrides = noOverrides();
   }
 }
-async function readGzipLayerEntries(source, limits = {}) {
+async function readGzipLayerEntries(source, limits = {}, keep = () => false) {
   const input = Readable.from(source);
   const gunzip = createGunzip();
   const entries = [];
   pipeline(input, gunzip, () => {
   });
   try {
-    for await (const entry of readTarEntries(gunzip, limits)) {
+    for await (const entry of readTarEntries(gunzip, limits, keep)) {
       entries.push(entry);
     }
   } finally {
@@ -5967,14 +6026,17 @@ var MAX_LISTED_PATHS = 30;
 var MAX_LISTED_PACKAGES = 30;
 var MAX_DETAILS_LENGTH = 2e4;
 var BOOKKEEPING_FILES = /* @__PURE__ */ new Set([
-  "etc/ld.so.cache",
-  "etc/shadow",
-  "etc/shadow-",
   "var/cache/ldconfig/aux-cache",
   "var/lib/dpkg/status",
   "var/lib/dpkg/status-old"
 ]);
-var BOOKKEEPING_TREES = ["var/cache/debconf/", "var/log/"];
+var BOOKKEEPING_TREES = ["var/log/"];
+var BOOKKEEPING_DIRECTORY_TREES = ["var/cache/debconf/"];
+var CHECKED_FILES = /* @__PURE__ */ new Map([
+  ["etc/ld.so.cache", sameLibraryCache],
+  ["etc/shadow", sameShadowAccounts],
+  ["etc/shadow-", sameShadowAccounts]
+]);
 function asRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value : null;
 }
@@ -6121,12 +6183,41 @@ function extractionPath(path6) {
   const segments = path6.replace(/^\.?\//, "").replace(/\/$/, "").split("/");
   return segments.some((segment) => segment === "" || segment === "." || segment === "..") ? null : segments.join("/");
 }
+function isBelowTree(path6, trees) {
+  return trees.some((tree) => path6.startsWith(tree) && path6.length > tree.length);
+}
 function isBookkeepingPath(path6) {
   const normalized = extractionPath(path6);
-  return normalized !== null && (BOOKKEEPING_FILES.has(normalized) || BOOKKEEPING_TREES.some((tree) => normalized.startsWith(tree) && normalized.length > tree.length));
+  return normalized !== null && (BOOKKEEPING_FILES.has(normalized) || CHECKED_FILES.has(normalized) || isBelowTree(normalized, BOOKKEEPING_TREES) || isBelowTree(normalized, BOOKKEEPING_DIRECTORY_TREES));
+}
+function keepsContent(path6) {
+  return CHECKED_FILES.has(extractionPath(path6) ?? "");
 }
 function isInertEntry(entry) {
   return entry.type === "directory" || entry.type === "file" && (entry.mode & 3657) === 0 && Object.keys(entry.xattrs).length === 0;
+}
+function isCheckedDifference(check, oldGroup, newGroup) {
+  if (oldGroup.length !== 1 || newGroup.length !== 1) {
+    return false;
+  }
+  const [before] = oldGroup;
+  const [after] = newGroup;
+  return before.content !== void 0 && after.content !== void 0 && isInertEntry(before) && entrySignature({ ...before, size: 0, sha256: "" }) === entrySignature({ ...after, size: 0, sha256: "" }) && check(before.content, after.content);
+}
+function isBookkeepingDifference(path6, oldGroup, newGroup) {
+  const normalized = extractionPath(path6);
+  if (normalized === null) {
+    return false;
+  }
+  const entries = [...oldGroup, ...newGroup];
+  const check = CHECKED_FILES.get(normalized);
+  if (check !== void 0) {
+    return isCheckedDifference(check, oldGroup, newGroup);
+  }
+  if (isBelowTree(normalized, BOOKKEEPING_DIRECTORY_TREES)) {
+    return entries.every((entry) => entry.type === "directory");
+  }
+  return (BOOKKEEPING_FILES.has(normalized) || isBelowTree(normalized, BOOKKEEPING_TREES)) && entries.every((entry) => isInertEntry(entry));
 }
 function linksIntoBookkeeping(path6, entries) {
   return !isBookkeepingPath(path6) && entries.some((entry) => entry.type === "hardlink" && (extractionPath(entry.linkTarget) === null || isBookkeepingPath(entry.linkTarget)));
@@ -6167,7 +6258,7 @@ function compareLayerEntries(oldEntries, newEntries, symlinks = /* @__PURE__ */ 
       comparison.violations.push(path6);
     } else if (same) {
       comparison.identical += oldGroup.length;
-    } else if (isBookkeepingPath(path6) && !isBelowSymlink(path6, symlinks) && [...oldGroup, ...newGroup].every((entry) => isInertEntry(entry))) {
+    } else if (!isBelowSymlink(path6, symlinks) && isBookkeepingDifference(path6, oldGroup, newGroup)) {
       comparison.bookkeeping.push(path6);
     } else {
       comparison.violations.push(path6);
@@ -6214,10 +6305,10 @@ async function compareContent({ registry, repository, oldLayers, newLayers, plat
     if (!GZIP_LAYER_TYPES.has(oldLayer.mediaType) || !GZIP_LAYER_TYPES.has(newLayer.mediaType)) {
       return "unsupported layer format";
     }
-    const oldEntries = await readGzipLayerEntries(registry.streamBlob(repository, oldLayer.digest));
+    const oldEntries = await readGzipLayerEntries(registry.streamBlob(repository, oldLayer.digest), {}, keepsContent);
     const comparison = compareLayerEntries(
       oldEntries,
-      oldLayer.digest === newLayer.digest ? oldEntries : await readGzipLayerEntries(registry.streamBlob(repository, newLayer.digest)),
+      oldLayer.digest === newLayer.digest ? oldEntries : await readGzipLayerEntries(registry.streamBlob(repository, newLayer.digest), {}, keepsContent),
       symlinks
     );
     platform.identicalEntries += oldLayer.digest === newLayer.digest ? 0 : comparison.identical;

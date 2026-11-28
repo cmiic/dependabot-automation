@@ -18,7 +18,13 @@ export interface TarEntry {
   sha256: string
   // Extended attributes (file capabilities live here), value hex-encoded.
   xattrs: Record<string, string>
+  // The content of a regular file the caller asked to keep; absent otherwise.
+  content?: Buffer
 }
+
+// Says for which paths the content is kept beside its hash. Only small files
+// are: one that is larger than a path may be comes back without it.
+export type KeepContent = (path: string) => boolean
 
 export type TarEntryType = 'file' | 'hardlink' | 'symlink' | 'char-device' | 'block-device' | 'directory' | 'fifo'
 
@@ -367,30 +373,36 @@ function deviceNumbers (block: Buffer, type: TarEntryType): string {
 }
 
 // Reads the content that follows the header of a regular file and returns its
-// SHA-256. Nothing follows the header of any other type.
-async function readContent (reader: ByteReader, type: TarEntryType, size: number): Promise<string> {
+// SHA-256, with the content itself when it is to be kept. Nothing follows the
+// header of any other type.
+async function readContent (reader: ByteReader, type: TarEntryType, size: number, keep: boolean): Promise<{ sha256: string, content?: Buffer }> {
   if (type !== 'file') {
     if (size !== 0) {
       throw new TarError(`${type} entry with content`)
     }
 
-    return ''
+    return { sha256: '' }
   }
 
   const hash = createHash('sha256')
+  const kept: Uint8Array[] | null = keep && size <= MAX_METADATA_BYTES ? [] : null
 
-  await reader.consume(size, piece => hash.update(piece))
+  await reader.consume(size, (piece) => {
+    hash.update(piece)
+    kept?.push(Uint8Array.from(piece))
+  })
   await reader.consume(padding(size))
 
-  return hash.digest('hex')
+  return kept === null ? { sha256: hash.digest('hex') } : { sha256: hash.digest('hex'), content: Buffer.concat(kept) }
 }
 
-async function readEntry (reader: ByteReader, block: Buffer, type: TarEntryType, overrides: Overrides): Promise<TarEntry> {
+async function readEntry (reader: ByteReader, block: Buffer, type: TarEntryType, overrides: Overrides, keep: KeepContent): Promise<TarEntry> {
   const size = overrides.size ?? parseNumber(block, 124, 12)
+  const path = overrides.path ?? headerPath(block)
 
   return {
-    sha256: await readContent(reader, type, size),
-    path: overrides.path ?? headerPath(block),
+    ...await readContent(reader, type, size, keep(path)),
+    path,
     type,
     mode: parseNumber(block, 100, 8) & 0o7777,
     uid: overrides.uid ?? parseNumber(block, 108, 8),
@@ -402,7 +414,7 @@ async function readEntry (reader: ByteReader, block: Buffer, type: TarEntryType,
   }
 }
 
-export async function* readTarEntries (source: AsyncIterable<Uint8Array>, limits: Partial<TarLimits> = {}): AsyncGenerator<TarEntry> {
+export async function* readTarEntries (source: AsyncIterable<Uint8Array>, limits: Partial<TarLimits> = {}, keep: KeepContent = () => false): AsyncGenerator<TarEntry> {
   const { maxUncompressedBytes, maxEntries } = { ...DEFAULT_LIMITS, ...limits }
   const reader = new ByteReader(source, maxUncompressedBytes)
   let overrides = noOverrides()
@@ -438,7 +450,7 @@ export async function* readTarEntries (source: AsyncIterable<Uint8Array>, limits
       throw new TarError('archive exceeds the entry limit')
     }
 
-    yield await readEntry(reader, block, type, overrides)
+    yield await readEntry(reader, block, type, overrides, keep)
 
     overrides = noOverrides()
   }
@@ -446,7 +458,7 @@ export async function* readTarEntries (source: AsyncIterable<Uint8Array>, limits
 
 // Reads a gzip-compressed layer to its end. An error from the source -- a
 // digest that does not match, a size limit -- surfaces here as a rejection.
-export async function readGzipLayerEntries (source: AsyncIterable<Uint8Array>, limits: Partial<TarLimits> = {}): Promise<TarEntry[]> {
+export async function readGzipLayerEntries (source: AsyncIterable<Uint8Array>, limits: Partial<TarLimits> = {}, keep: KeepContent = () => false): Promise<TarEntry[]> {
   const input = Readable.from(source)
   const gunzip = createGunzip()
   const entries: TarEntry[] = []
@@ -456,7 +468,7 @@ export async function readGzipLayerEntries (source: AsyncIterable<Uint8Array>, l
   pipeline(input, gunzip, () => {})
 
   try {
-    for await (const entry of readTarEntries(gunzip, limits)) {
+    for await (const entry of readTarEntries(gunzip, limits, keep)) {
       entries.push(entry)
     }
   } finally {

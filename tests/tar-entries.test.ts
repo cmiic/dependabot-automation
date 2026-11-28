@@ -69,6 +69,24 @@ test('readTarEntries reads content that spans many blocks and stream chunks', as
   ])
 })
 
+test('readTarEntries keeps the content of the files it is asked to', async () => {
+  const large = 'x'.repeat(1024 * 1024 + 1)
+  const archive = tarArchive([{ path: 'etc/shadow', content: 'root:*:20761::::::\n' }, { path: 'etc/passwd', content: 'root:x:0:0\n' }, { path: 'etc/large', content: large }])
+  const entries: TarEntry[] = []
+
+  for await (const entry of readTarEntries(inChunks(archive, 7), {}, path => path !== 'etc/passwd')) {
+    entries.push(entry)
+  }
+
+  assert.equal(entries[0].content?.toString(), 'root:*:20761::::::\n')
+  assert.equal(entries[0].sha256, sha256('root:*:20761::::::\n'))
+  // Not asked for, and too large to keep: the hash is all there is.
+  assert.equal('content' in entries[1], false)
+  assert.equal('content' in entries[2], false)
+  assert.equal(entries[2].sha256, sha256(large))
+  assert.equal((await readGzipLayerEntries(inChunks(gzipLayer([{ path: 'a', content: 'kept' }])), {}, () => true))[0].content?.toString(), 'kept')
+})
+
 test('readTarEntries applies pax records to the next entry only', async () => {
   const longPath = `${'deep/'.repeat(40)}file`
   const capability = Buffer.from([1, 0, 0, 2, 0, 4])

@@ -5,6 +5,7 @@ import type { ImageRegistry, RegistryManifest } from '../../src/lib/image-regist
 import type { TarSpec } from './tar.ts'
 
 import { normalizeImageName } from '../../src/lib/docker-images.ts'
+import { libraryCache } from './ld-cache.ts'
 import { gzipLayer, inChunks } from './tar.ts'
 
 // A registry holding two builds of one image, for tests that compare them.
@@ -141,11 +142,14 @@ export function imageSpec (build: 'old' | 'new'): ImageSpec {
     appLayers: [
       [
         { path: 'etc/passwd', content: 'node:x:1000:1000::/home/node:/bin/bash\n' },
-        { path: 'etc/shadow', mode: 0o640, content: `node:!:${stamp}::::::\n`, mtime }
+        { path: 'etc/shadow', mode: 0o640, content: `root:*:${old ? 20761 : 20780}:0:99999:7:::\nnode:!:${old ? 20768 : 20781}:0:99999:7:::\n`, mtime }
       ],
       [
         { path: 'usr/local/bin/node', mode: 0o755, content: 'the node binary', mtime },
-        { path: 'etc/ld.so.cache', content: `cache for ${stamp}`, mtime },
+        { path: 'etc/ld.so.cache', content: libraryCache({ generator: `ldconfig (Debian GLIBC 2.41-12+${stamp}) stable release version 2.41` }), mtime },
+        { path: 'var/cache/debconf/', flag: '5', mtime },
+        { path: 'var/cache/debconf/config.dat', content: 'Name: debconf/frontend\n', mtime },
+        ...(old ? [] : [{ path: 'var/cache/debconf/tmp.ci/', flag: '5', mtime }]),
         { path: 'var/lib/dpkg/status', content: `Package: libc6\nVersion: ${stamp}\n`, mtime },
         { path: 'var/log/', flag: '5', mtime },
         { path: 'var/log/dpkg.log', content: `installed ${stamp}\n`, mtime }

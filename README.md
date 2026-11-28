@@ -89,14 +89,23 @@ Publishers of base images rebuild a version tag whenever the image below it gets
 | `base-genuine` | Each image starts with exactly the layers of the base it names, fetched by digest from the base image's own repository. |
 | `same-content` | Above the base, both images have the same number of layers and the same files in the same order: same path, type, mode, owner, link target, extended attributes and content. |
 
-`same-content` allows differences on a fixed list of paths that a package manager rewrites whenever the packages below it change: `etc/ld.so.cache`, `etc/shadow`, `etc/shadow-`, `var/lib/dpkg/status`, `var/lib/dpkg/status-old`, `var/cache/ldconfig/aux-cache`, and anything under `var/cache/debconf/` and `var/log/`. An entry there may differ only if it is a directory or a regular file without execute, setuid, setgid or sticky bits and without extended attributes. A difference anywhere else fails the check, and the comment names the path. So does a hard link from any other path to a path on this list, since it is the same file, and a file on this list that lies below a symbolic link, since it is written where the link leads. A layer entry that tar readers would extract differently (a sparse file, or an entry named by more than one extended header) cannot be compared, and the update stays rejected.
+`same-content` allows differences only on a fixed list of paths that a package manager rewrites whenever the packages below it change, and on each only as far as a rebuild changes it:
+
+| Path | What may differ |
+| --- | --- |
+| `etc/shadow`, `etc/shadow-` | The day of each account's last password change. The accounts, their order, the password hashes and the expiry rules must be the same. |
+| `etc/ld.so.cache` | The closing line that names the glibc version that wrote the file. Everything the loader reads, which file stands for which library, must be the same byte for byte. A cache without that line must be identical. |
+| anything under `var/cache/debconf/` | Directories may come and go. Files must be the same. |
+| `var/lib/dpkg/status`, `var/lib/dpkg/status-old`, `var/cache/ldconfig/aux-cache`, anything under `var/log/` | The content, as long as the entry is a directory or a regular file without execute, setuid, setgid or sticky bits and without extended attributes. |
+
+The owner and the mode of `etc/shadow`, `etc/shadow-` and `etc/ld.so.cache` must also be the same, and a layer must not add or remove one of them. A difference anywhere else fails the check, and the comment names the path. So does a hard link from any other path to a path on this list, since it is the same file, and a file on this list that lies below a symbolic link, since it is written where the link leads. A layer entry that tar readers would extract differently (a sparse file, or an entry named by more than one extended header) cannot be compared, and the update stays rejected.
 
 An approved digest-only update waits `digest-only-extra-days` longer than the quarantine. Its wait counts from the first evaluation that verified it: a pull request that was rejected for a week and verifies after a re-run starts waiting then.
 
 What the comparison does not show:
 
 - Nothing a registry serves is signed. The comparison shows that the new image is the old one on a newer base, not that the new base is sound. The base is accepted because you listed its repository in `trusted-images`, and because of the wait.
-- The files on the list above can differ freely within the stated limits.
+- The content of the dpkg status file, the ldconfig auxiliary cache and the files under `var/log/` is not inspected. Nothing in the image executes or loads these files, and every path that could point the loader or a program at them has to be identical. A changed dpkg status file can still mislead a later `apt` run in an image built on top of this one, for example about which package versions are installed.
 - The source revision and the package list in the comment come from the image's own unsigned metadata. They are there for a reviewer and decide nothing.
 - The comparison is made when the pull request is evaluated. If the tag moves afterwards, the pull request is evaluated again only when Dependabot updates it, which then starts a new quarantine.
 

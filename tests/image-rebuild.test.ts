@@ -18,12 +18,14 @@ import {
   evaluateDigestOnlyUpdates,
   inlineCode,
   isBookkeepingPath,
+  keepsContent,
   listPlatforms,
   parseDigestOnlyMode,
   renderEvidence,
   stableStringify,
   summarizeEvidence
 } from '../src/lib/image-rebuild.ts'
+import { libraryCache } from './helpers/ld-cache.ts'
 import { DEBIAN, ENTRYPOINT, NODE, TAG, TRUSTED, digestOf, scenario } from './helpers/registry.ts'
 
 const OCI_INDEX = 'application/vnd.oci.image.index.v1+json'
@@ -52,11 +54,12 @@ test('a rebuild on a newer base is verified on every platform', async () => {
   for (const platform of evidence.platforms) {
     assert.equal(platform.contentCompared, true)
     assert.equal(platform.layersAboveBase, 3)
-    assert.deepEqual(platform.bookkeepingPaths, ['etc/shadow', 'etc/ld.so.cache', 'var/lib/dpkg/status', 'var/log/dpkg.log'])
+    assert.deepEqual(platform.bookkeepingPaths, ['etc/shadow', 'etc/ld.so.cache', 'var/cache/debconf/tmp.ci/', 'var/lib/dpkg/status', 'var/log/dpkg.log'])
     assert.deepEqual(platform.otherPaths, [])
-    // passwd and the platform marker, the binary, the log directory and its
-    // marker, the entrypoint and its marker: everything but the bookkeeping.
-    assert.equal(platform.identicalEntries, 7)
+    // passwd and the platform marker; the binary, the debconf directory with
+    // its config, the log directory and the marker; the entrypoint and its
+    // marker: everything but the bookkeeping.
+    assert.equal(platform.identicalEntries, 9)
     assert.equal(platform.baseName, 'debian:trixie-slim')
     assert.notEqual(platform.oldBaseDigest, platform.newBaseDigest)
   }
@@ -114,6 +117,69 @@ test('any change to the runtime config is not a rebuild, whatever the field', as
     setRuntime(newSpec, 'Labels', { 'org.opencontainers.image.created': '2026-11-24T04:42:26Z', 'maintainer': 'someone else' })
   }))
   assert.deepEqual(failures(labelled), ['same-config: changed: Labels'])
+})
+
+test('a password hash, a library path or a debconf answer that changed is not bookkeeping', async () => {
+  const withContent = (layer: TarSpec[], path: string, content: string | Buffer): TarSpec[] =>
+    layer.map(spec => spec.path === path ? { ...spec, content } : spec)
+  const cases: Array<[string, (newSpec: ImageSpec) => void, string]> = [
+    ['a password for root', (newSpec) => {
+      newSpec.appLayers[0] = withContent(newSpec.appLayers[0], 'etc/shadow', 'root:$6$salt$hash:20780:0:99999:7:::\nnode:!:20781:0:99999:7:::\n')
+    }, 'etc/shadow'],
+    // A file nothing can execute, and a cache that makes the loader map it
+    // into every process that asks for the library.
+    ['a library loaded from a log directory', (newSpec) => {
+      newSpec.appLayers[1] = [
+        ...withContent(newSpec.appLayers[1], 'etc/ld.so.cache', libraryCache({
+          generator: 'ldconfig (Debian GLIBC 2.41-12+deb13u5) stable release version 2.41',
+          libraries: { 'libssl.so.3': '/var/log/apt/libssl.so.3' }
+        })),
+        { path: 'var/log/apt/libssl.so.3', content: 'not the library' }
+      ]
+    }, 'etc/ld.so.cache'],
+    ['a debconf answer', (newSpec) => {
+      newSpec.appLayers[1] = withContent(newSpec.appLayers[1], 'var/cache/debconf/config.dat', 'Name: debconf/frontend\nValue: changed\n')
+    }, 'var/cache/debconf/config.dat']
+  ]
+
+  for (const [name, adjust, path] of cases) {
+    const evidence = await collect(scenario(adjust))
+
+    assert.equal(evidence.verified, false, name)
+    assert.deepEqual(failures(evidence), ['same-content: 1 path(s) differ outside package-manager bookkeeping'], name)
+    assert.deepEqual(evidence.platforms[0].otherPaths, [path], name)
+  }
+})
+
+test('compareLayerEntries checks the content of the files it keeps', () => {
+  const account = (content: string, overrides: Partial<TarEntry> = {}): TarEntry =>
+    entry('etc/shadow', { mode: 0o640, size: content.length, sha256: digestOf(content), content: Buffer.from(content), ...overrides })
+  const before = account('root:*:20761:0:99999:7:::\n')
+  const after = account('root:*:20780:0:99999:7:::\n')
+  const unread: TarEntry = { ...before }
+  delete unread.content
+
+  assert.deepEqual(compareLayerEntries([before], [after]), { identical: 0, bookkeeping: ['etc/shadow'], violations: [], reordered: null })
+  assert.deepEqual(compareLayerEntries([before], [account('root::20780:0:99999:7:::\n')]).violations, ['etc/shadow'])
+  // Without the content there is nothing to check the difference against.
+  assert.deepEqual(compareLayerEntries([unread], [after]).violations, ['etc/shadow'])
+  // A file that only one side has replaces the one of the base, whatever it says.
+  assert.deepEqual(compareLayerEntries([], [after]).violations, ['etc/shadow'])
+  assert.deepEqual(compareLayerEntries([before], []).violations, ['etc/shadow'])
+  assert.deepEqual(compareLayerEntries([before], [after, after]).violations, ['etc/shadow'])
+  assert.deepEqual(compareLayerEntries([before], [account('root:*:20780:0:99999:7:::\n', { mode: 0o644 })]).violations, ['etc/shadow'])
+  assert.deepEqual(compareLayerEntries([before], [account('root:*:20780:0:99999:7:::\n', { uid: 1000 })]).violations, ['etc/shadow'])
+
+  assert.equal(keepsContent('./etc/shadow'), true)
+  assert.equal(keepsContent('etc/ld.so.cache'), true)
+  assert.equal(keepsContent('etc/passwd'), false)
+  assert.equal(keepsContent('etc/../etc/shadow'), false)
+
+  // Below var/cache/debconf a directory may come and go; a file may not change.
+  const directory = entry('var/cache/debconf/tmp.ci/', { type: 'directory', mode: 0o755, size: 0, sha256: '' })
+  assert.deepEqual(compareLayerEntries([], [directory]).bookkeeping, ['var/cache/debconf/tmp.ci/'])
+  assert.deepEqual(compareLayerEntries([entry('var/cache/debconf/config.dat')], [entry('var/cache/debconf/config.dat', { sha256: 'b' })]).violations, ['var/cache/debconf/config.dat'])
+  assert.deepEqual(compareLayerEntries([], [entry('var/cache/debconf/passwords.dat')]).violations, ['var/cache/debconf/passwords.dat'])
 })
 
 test('differences on bookkeeping paths count only for inert files', async () => {
@@ -496,8 +562,8 @@ test('renderEvidence writes a verified rebuild for a reviewer', async () => {
   assert.match(text, /- Built \(`linux\/amd64`\): `2026-11-11T18:42:17Z` → `2026-11-24T04:42:26Z`/)
   assert.match(text, /- Source revision, as the image states it: `1274f3ee37d4d0e59d308ea25b83d9e21e4db862` \(unchanged\)/)
   assert.match(text, /- Base `debian:trixie-slim`: `sha256:[0-9a-f]{12}…` → `sha256:[0-9a-f]{12}…`; the base tag serves the new digest/)
-  assert.match(text, /- Files above the base, compared on `linux\/amd64`, `linux\/arm64\/v8`: 14 identical entries in rebuilt layers/)
-  assert.match(text, /- Package-manager bookkeeping that differs: `etc\/ld\.so\.cache`, `etc\/shadow`, `var\/lib\/dpkg\/status`, `var\/log\/dpkg\.log`/)
+  assert.match(text, /- Files above the base, compared on `linux\/amd64`, `linux\/arm64\/v8`: 18 identical entries in rebuilt layers/)
+  assert.match(text, /- Package-manager bookkeeping that differs: `etc\/ld\.so\.cache`, `etc\/shadow`, `var\/cache\/debconf\/tmp\.ci\/`, `var\/lib\/dpkg\/status`, `var\/log\/dpkg\.log`/)
   assert.match(text, /unsigned, the publisher's own claim\):\n {2}- `openssl`: `3\.5\.7-1~deb13u3` → `3\.5\.9-1~deb13u1`/)
   assert.doesNotMatch(text, /Failed|Other paths/)
 })

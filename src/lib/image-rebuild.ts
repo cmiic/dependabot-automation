@@ -12,6 +12,7 @@ import {
   parseTrustedImages,
   resolveImageStatus
 } from './docker-images.ts'
+import { sameLibraryCache, sameShadowAccounts } from './bookkeeping-files.ts'
 import { readGzipLayerEntries } from './tar-entries.ts'
 
 // A digest-only update is new content under an unchanged tag. Nothing in a
@@ -125,14 +126,19 @@ const MAX_DETAILS_LENGTH = 20_000
 // seen in a real rebuild of a Debian-based image. The list is closed on
 // purpose: a difference anywhere else keeps the update with a reviewer.
 const BOOKKEEPING_FILES = new Set([
-  'etc/ld.so.cache',
-  'etc/shadow',
-  'etc/shadow-',
   'var/cache/ldconfig/aux-cache',
   'var/lib/dpkg/status',
   'var/lib/dpkg/status-old'
 ])
-const BOOKKEEPING_TREES = ['var/cache/debconf/', 'var/log/']
+const BOOKKEEPING_TREES = ['var/log/']
+// Below these only directories may come and go; a file has to stay as it was.
+const BOOKKEEPING_DIRECTORY_TREES = ['var/cache/debconf/']
+// These may differ only the way the check for each allows.
+const CHECKED_FILES = new Map<string, (before: Buffer, after: Buffer) => boolean>([
+  ['etc/ld.so.cache', sameLibraryCache],
+  ['etc/shadow', sameShadowAccounts],
+  ['etc/shadow-', sameShadowAccounts]
+])
 
 function asRecord (value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null
@@ -354,17 +360,70 @@ function extractionPath (path: string): string | null {
   return segments.some(segment => segment === '' || segment === '.' || segment === '..') ? null : segments.join('/')
 }
 
+function isBelowTree (path: string, trees: string[]): boolean {
+  return trees.some(tree => path.startsWith(tree) && path.length > tree.length)
+}
+
 export function isBookkeepingPath (path: string): boolean {
   const normalized = extractionPath(path)
 
-  return normalized !== null
-    && (BOOKKEEPING_FILES.has(normalized) || BOOKKEEPING_TREES.some(tree => normalized.startsWith(tree) && normalized.length > tree.length))
+  return normalized !== null && (
+    BOOKKEEPING_FILES.has(normalized)
+    || CHECKED_FILES.has(normalized)
+    || isBelowTree(normalized, BOOKKEEPING_TREES)
+    || isBelowTree(normalized, BOOKKEEPING_DIRECTORY_TREES)
+  )
+}
+
+// Whether the layer reader should keep the content of the file at this path
+// beside its hash.
+export function keepsContent (path: string): boolean {
+  return CHECKED_FILES.has(extractionPath(path) ?? '')
 }
 
 // Bookkeeping is data: a directory, or a plain file nothing can execute.
 function isInertEntry (entry: TarEntry): boolean {
   return entry.type === 'directory'
     || (entry.type === 'file' && (entry.mode & 0o7111) === 0 && Object.keys(entry.xattrs).length === 0)
+}
+
+// A checked file is the same file on both sides -- one entry, same owner and
+// mode -- whose content differs only where its check allows.
+function isCheckedDifference (check: (before: Buffer, after: Buffer) => boolean, oldGroup: TarEntry[], newGroup: TarEntry[]): boolean {
+  if (oldGroup.length !== 1 || newGroup.length !== 1) {
+    return false
+  }
+
+  const [before] = oldGroup
+  const [after] = newGroup
+
+  return before.content !== undefined
+    && after.content !== undefined
+    && isInertEntry(before)
+    && entrySignature({ ...before, size: 0, sha256: '' }) === entrySignature({ ...after, size: 0, sha256: '' })
+    && check(before.content, after.content)
+}
+
+// Whether what differs at this path is something a rebuild changes.
+function isBookkeepingDifference (path: string, oldGroup: TarEntry[], newGroup: TarEntry[]): boolean {
+  const normalized = extractionPath(path)
+
+  if (normalized === null) {
+    return false
+  }
+
+  const entries = [...oldGroup, ...newGroup]
+  const check = CHECKED_FILES.get(normalized)
+
+  if (check !== undefined) {
+    return isCheckedDifference(check, oldGroup, newGroup)
+  }
+
+  if (isBelowTree(normalized, BOOKKEEPING_DIRECTORY_TREES)) {
+    return entries.every(entry => entry.type === 'directory')
+  }
+
+  return (BOOKKEEPING_FILES.has(normalized) || isBelowTree(normalized, BOOKKEEPING_TREES)) && entries.every(entry => isInertEntry(entry))
 }
 
 // A hard link is the same file as its target. One that reaches into the
@@ -426,7 +485,7 @@ export function compareLayerEntries (oldEntries: TarEntry[], newEntries: TarEntr
       comparison.violations.push(path)
     } else if (same) {
       comparison.identical += oldGroup.length
-    } else if (isBookkeepingPath(path) && !isBelowSymlink(path, symlinks) && [...oldGroup, ...newGroup].every(entry => isInertEntry(entry))) {
+    } else if (!isBelowSymlink(path, symlinks) && isBookkeepingDifference(path, oldGroup, newGroup)) {
       comparison.bookkeeping.push(path)
     } else {
       comparison.violations.push(path)
@@ -506,10 +565,10 @@ async function compareContent ({ registry, repository, oldLayers, newLayers, pla
 
     // A layer both images share is read as well: a hard link in it can point
     // at a file that another layer changes.
-    const oldEntries = await readGzipLayerEntries(registry.streamBlob(repository, oldLayer.digest))
+    const oldEntries = await readGzipLayerEntries(registry.streamBlob(repository, oldLayer.digest), {}, keepsContent)
     const comparison = compareLayerEntries(
       oldEntries,
-      oldLayer.digest === newLayer.digest ? oldEntries : await readGzipLayerEntries(registry.streamBlob(repository, newLayer.digest)),
+      oldLayer.digest === newLayer.digest ? oldEntries : await readGzipLayerEntries(registry.streamBlob(repository, newLayer.digest), {}, keepsContent),
       symlinks
     )
 
