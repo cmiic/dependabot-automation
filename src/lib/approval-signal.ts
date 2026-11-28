@@ -10,6 +10,10 @@ const APPROVAL_CHECKED_AT_SLACK_MS = 5 * 60 * 1000
 // them -- and lets the update through without waiting.
 const UNAPPLIED_COOLDOWN_NOTICE = 'Cooldown could not be applied because no publication date was available from the registry.'
 
+// The dependency file status of an approval that rests on a digest-only update
+// having been verified as a rebuild.
+export const VERIFIED_REBUILD_STATUS = 'verified-rebuild'
+
 interface TrustedCommentMetadata {
   created_at: string
 }
@@ -31,6 +35,7 @@ export interface ApprovalCommentPayload {
   dependencyKey?: string | null
   checkedAt?: unknown
   cooldownDays?: unknown
+  rebuildDays?: unknown
 }
 
 export interface BuildApprovalCommentOptions {
@@ -43,7 +48,13 @@ export interface BuildApprovalCommentOptions {
   lockfileStatus?: string
   dependencyKey?: string | null
   checkedAt?: string
+  // Every day added before the quarantine, whatever the reason; the cron reads
+  // this one number.
   cooldownDays?: number
+  // The part of cooldownDays added for a digest-only update, for the comment.
+  rebuildDays?: number
+  // Markdown appended below the summary.
+  details?: string[]
 }
 
 export interface ResolveApprovalCheckedAtOptions {
@@ -51,6 +62,7 @@ export interface ResolveApprovalCheckedAtOptions {
   existingComment?: TrustedCommentMetadata | null
   sha: string
   dependencyKey?: string | null
+  verifiedRebuild?: boolean
   fallbackCheckedAt?: string
 }
 
@@ -58,7 +70,11 @@ function isDependencyUpdate (value: unknown): value is DependencyUpdate {
   return typeof value === 'object' && value !== null && typeof (value as DependencyUpdate).dependencyName === 'string'
 }
 
-export function buildDependencyKey (updatedDependenciesJson?: string | null): string | null {
+// `imageKeys` are the image references a docker update now points at, digest
+// included (imageDigestKeys). Dependabot's metadata names only the tag, so
+// without them new content pushed under the same tag would count as the same
+// update and inherit its quarantine.
+export function buildDependencyKey (updatedDependenciesJson?: string | null, imageKeys: string[] = []): string | null {
   if (!updatedDependenciesJson) {
     return null
   }
@@ -78,7 +94,9 @@ export function buildDependencyKey (updatedDependenciesJson?: string | null): st
     .map(dep => `${dep.dependencyName}:${dep.prevVersion ?? ''}:${dep.newVersion ?? ''}`)
     .sort(compareStrings)
 
-  return entries.join(',')
+  const key = entries.join(',')
+
+  return imageKeys.length > 0 ? `${key}|${imageKeys.join(',')}` : key
 }
 
 export function getApprovalCheckedAt (
@@ -106,16 +124,28 @@ export function getApprovalCheckedAt (
 
 // Whether an earlier evaluation covered the same update: the same head, or a
 // rebase of an approved pull request that left the dependency versions alone.
-function isSameUpdate ({ existingPayload, sha, dependencyKey }: {
+//
+// A verified rebuild is held to more. Its approval rests on a comparison made
+// at that moment, so its wait counts only from an earlier approval of the same
+// kind: a head that was rejected last week and verifies today starts today.
+function isSameUpdate ({ existingPayload, sha, dependencyKey, verifiedRebuild = false }: {
   existingPayload?: ApprovalCommentPayload | null
   sha: string
   dependencyKey: string | null
+  verifiedRebuild?: boolean
 }): boolean {
-  if (existingPayload?.sha === sha) {
-    return true
+  const sameHead = existingPayload?.sha === sha
+  const sameApprovedVersions = Boolean(dependencyKey)
+    && existingPayload?.dependencyKey === dependencyKey
+    && existingPayload?.status === 'approved'
+
+  if (verifiedRebuild) {
+    return existingPayload?.status === 'approved'
+      && existingPayload.dependencyFileStatus === VERIFIED_REBUILD_STATUS
+      && (sameHead || sameApprovedVersions)
   }
 
-  return Boolean(dependencyKey) && existingPayload?.dependencyKey === dependencyKey && existingPayload?.status === 'approved'
+  return sameHead || sameApprovedVersions
 }
 
 export function resolveApprovalCheckedAt ({
@@ -123,11 +153,12 @@ export function resolveApprovalCheckedAt ({
   existingComment,
   sha,
   dependencyKey = null,
+  verifiedRebuild = false,
   fallbackCheckedAt = new Date().toISOString()
 }: ResolveApprovalCheckedAtOptions): string {
   const checkedAt = getApprovalCheckedAt(existingPayload, existingComment)
 
-  if (checkedAt && isSameUpdate({ existingPayload, sha, dependencyKey })) {
+  if (checkedAt && isSameUpdate({ existingPayload, sha, dependencyKey, verifiedRebuild })) {
     return checkedAt
   }
 
@@ -146,11 +177,11 @@ export function hasUnappliedCooldownNotice (body: string | null | undefined): bo
   return text.includes(UNAPPLIED_COOLDOWN_NOTICE.toLowerCase())
 }
 
-export function parseFallbackCooldownDays (raw: string | null | undefined): number {
+function parseWholeDays (raw: string | null | undefined, input: string, fallback: number): number {
   const value = (raw ?? '').trim()
 
   if (value === '') {
-    return 3
+    return fallback
   }
 
   // A long enough run of digits parses to Infinity, which the approval comment
@@ -158,10 +189,18 @@ export function parseFallbackCooldownDays (raw: string | null | undefined): numb
   const days = /^\d+$/.test(value) ? Number.parseInt(value, 10) : Number.NaN
 
   if (!Number.isSafeInteger(days)) {
-    throw new Error(`fallback-cooldown-days must be a whole number of days, got "${value}"`)
+    throw new Error(`${input} must be a whole number of days, got "${value}"`)
   }
 
   return days
+}
+
+export function parseFallbackCooldownDays (raw: string | null | undefined): number {
+  return parseWholeDays(raw, 'fallback-cooldown-days', 3)
+}
+
+export function parseDigestOnlyExtraDays (raw: string | null | undefined): number {
+  return parseWholeDays(raw, 'digest-only-extra-days', 2)
 }
 
 // Missing means the approval predates the field, or no cooldown was added, and
@@ -175,6 +214,12 @@ export function getApprovalCooldownDays (payload: ApprovalCommentPayload | null 
   }
 
   return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null
+}
+
+function recordedRebuildDays (payload: ApprovalCommentPayload | null | undefined): number {
+  const value = payload?.rebuildDays
+
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : 0
 }
 
 // The cooldown Dependabot could not apply is waited out first, then the
@@ -191,18 +236,25 @@ export function resolveApprovalCooldownDays ({
   existingPayload,
   sha,
   dependencyKey = null,
+  verifiedRebuild = false,
   detectedCooldownDays
 }: {
   existingPayload?: ApprovalCommentPayload | null
   sha: string
   dependencyKey?: string | null
+  verifiedRebuild?: boolean
   detectedCooldownDays: number
 }): number {
-  if (!isSameUpdate({ existingPayload, sha, dependencyKey })) {
+  if (!isSameUpdate({ existingPayload, sha, dependencyKey, verifiedRebuild })) {
     return detectedCooldownDays
   }
 
-  return Math.max(getApprovalCooldownDays(existingPayload) ?? 0, detectedCooldownDays)
+  const recordedDays = getApprovalCooldownDays(existingPayload) ?? 0
+  // Days recorded for a verified rebuild belong to that verdict. An evaluation
+  // that does not reach it again keeps only the rest.
+  const rebuildDays = verifiedRebuild ? 0 : Math.min(recordedRebuildDays(existingPayload), recordedDays)
+
+  return Math.max(recordedDays - rebuildDays, detectedCooldownDays)
 }
 
 export function buildApprovalComment ({
@@ -215,10 +267,14 @@ export function buildApprovalComment ({
   lockfileStatus,
   dependencyKey = null,
   checkedAt = new Date().toISOString(),
-  cooldownDays = 0
+  cooldownDays = 0,
+  rebuildDays = 0,
+  details = []
 }: BuildApprovalCommentOptions): string {
   const resolvedDependencyFileStatus = dependencyFileStatus || lockfileStatus || 'skipped'
   const resolvedLockfileStatus = lockfileStatus || resolvedDependencyFileStatus
+  const digestOnlyDays = Math.min(rebuildDays, cooldownDays)
+  const missedCooldownDays = cooldownDays - digestOnlyDays
   const payload = JSON.stringify({
     status,
     sha,
@@ -230,7 +286,8 @@ export function buildApprovalComment ({
     dependencyKey,
     checkedAt,
     // Only written when set, so every other approval keeps its earlier shape.
-    ...(cooldownDays > 0 ? { cooldownDays } : {})
+    ...(cooldownDays > 0 ? { cooldownDays } : {}),
+    ...(digestOnlyDays > 0 ? { rebuildDays: digestOnlyDays } : {})
   })
 
   const humanStatus = status === 'approved' ? 'approved' : 'not approved'
@@ -248,7 +305,9 @@ export function buildApprovalComment ({
     `- Dependency file status: \`${resolvedDependencyFileStatus}\``,
     `- Lockfile status: \`${resolvedLockfileStatus}\``,
     `- Checked at: \`${checkedAt}\``,
-    ...(cooldownDays > 0 ? [`- Cooldown: not applied by Dependabot, \`${cooldownDays}\` day(s) added before the quarantine`] : [])
+    ...(missedCooldownDays > 0 ? [`- Cooldown: not applied by Dependabot, \`${missedCooldownDays}\` day(s) added before the quarantine`] : []),
+    ...(digestOnlyDays > 0 ? [`- Digest-only update: \`${digestOnlyDays}\` day(s) added before the quarantine`] : []),
+    ...(details.length > 0 ? ['', ...details] : [])
   ].join('\n')
 }
 

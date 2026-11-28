@@ -254,12 +254,7 @@ function imageCheckStatus ({ errors, invalidTrustedImages, violations, unpinnedI
   return 'clear'
 }
 
-export function checkChangedImageReferences ({ baseSha, changedFiles, trustedImages, cwd = process.cwd() }: {
-  baseSha: string
-  changedFiles: string[]
-  trustedImages: string[]
-  cwd?: string
-}): {
+export interface ImageCheckResult {
   ok: boolean
   status: string
   changes: ImageReferenceChange[]
@@ -268,8 +263,37 @@ export function checkChangedImageReferences ({ baseSha, changedFiles, trustedIma
   violations: string[]
   unpinnedImages: string[]
   digestOnlyUpdates: string[]
+  digestOnlyChanges: ImageReferenceChange[]
   untrustedImages: string[]
-} {
+}
+
+function describeChange (change: ImageReferenceChange): string {
+  return `${change.file}:${change.line}: ${formatImageReference(change.to)}`
+}
+
+// The status once some digest-only changes have been verified as rebuilds.
+// Every change still counts as a change -- a pull request whose only change
+// was verified is clear, not empty -- and every other rule still applies.
+export function resolveImageStatus (result: ImageCheckResult, isVerified: (change: ImageReferenceChange) => boolean): string {
+  return imageCheckStatus({
+    ...result,
+    digestOnlyUpdates: result.digestOnlyChanges.filter(change => !isVerified(change)).map(describeChange)
+  })
+}
+
+// What the changed references now point at, for the key that decides whether a
+// later evaluation is still looking at the same update. Dependabot's own
+// metadata names the tag only, and a tag can be given new content.
+export function imageDigestKeys (changes: ImageReferenceChange[]): string[] {
+  return [...new Set(changes.map(({ to }) => `${normalizeImageName(to.name)}:${to.tag ?? ''}@${to.digest ?? ''}`))].sort(compareStrings)
+}
+
+export function checkChangedImageReferences ({ baseSha, changedFiles, trustedImages, cwd = process.cwd() }: {
+  baseSha: string
+  changedFiles: string[]
+  trustedImages: string[]
+  cwd?: string
+}): ImageCheckResult {
   const trusted = parseTrustedImages(trustedImages)
   const changes: ImageReferenceChange[] = []
   const violations: string[] = []
@@ -291,14 +315,13 @@ export function checkChangedImageReferences ({ baseSha, changedFiles, trustedIma
   // A tag can be moved to different content at any time; only a digest pins it.
   const unpinnedImages = changes
     .filter(change => change.to.digest === null)
-    .map(change => `${change.file}:${change.line}: ${formatImageReference(change.to)}`)
+    .map(describeChange)
   // New content under an unchanged tag is what a re-push produces, and a stolen
   // registry credential is enough for one. Dependabot labels the re-push of a
   // full version tag (1.5.4 -> 1.5.4, new digest) a semver-patch update, so the
   // update-type rule lets it through and only this catches it.
-  const digestOnlyUpdates = changes
-    .filter(change => change.from.tag === change.to.tag)
-    .map(change => `${change.file}:${change.line}: ${formatImageReference(change.to)}`)
+  const digestOnlyChanges = changes.filter(change => change.from.tag === change.to.tag)
+  const digestOnlyUpdates = digestOnlyChanges.map(describeChange)
   const untrustedImages = [...new Set(
     changes
       .filter(change => !isTrustedImage(change.to.name, trusted))
@@ -312,6 +335,7 @@ export function checkChangedImageReferences ({ baseSha, changedFiles, trustedIma
     violations,
     unpinnedImages,
     digestOnlyUpdates,
+    digestOnlyChanges,
     untrustedImages
   }
   const status = imageCheckStatus(result)

@@ -9,6 +9,7 @@ import {
   hasUnappliedCooldownNotice,
   isAutomationApprovalComment,
   parseApprovalComment,
+  parseDigestOnlyExtraDays,
   parseFallbackCooldownDays,
   requiredApprovalAgeDays,
   resolveApprovalCheckedAt,
@@ -338,4 +339,146 @@ test('resolveApprovalCooldownDays does not carry days across a rejected rebase o
     sha: 'abc',
     detectedCooldownDays: 3
   }), 3)
+})
+
+const NODE_KEY = 'library/node::26.13.1-trixie-slim'
+const OLD_IMAGE = `docker.io/library/node:26.13.1-trixie-slim@sha256:${'a'.repeat(64)}`
+const NEW_IMAGE = `docker.io/library/node:26.13.1-trixie-slim@sha256:${'b'.repeat(64)}`
+const NODE_METADATA = JSON.stringify([{ dependencyName: 'library/node', prevVersion: '', newVersion: '26.13.1-trixie-slim' }])
+
+test('buildDependencyKey tells new content under the same tag apart', () => {
+  assert.equal(buildDependencyKey(NODE_METADATA), NODE_KEY)
+  assert.equal(buildDependencyKey(NODE_METADATA, []), NODE_KEY)
+  assert.equal(buildDependencyKey(NODE_METADATA, [OLD_IMAGE]), `${NODE_KEY}|${OLD_IMAGE}`)
+  assert.equal(buildDependencyKey(NODE_METADATA, [OLD_IMAGE, 'docker.io/library/postgres:18.1@sha256:c']), `${NODE_KEY}|${OLD_IMAGE},docker.io/library/postgres:18.1@sha256:c`)
+  assert.notEqual(buildDependencyKey(NODE_METADATA, [OLD_IMAGE]), buildDependencyKey(NODE_METADATA, [NEW_IMAGE]))
+  // Without Dependabot's metadata there is no key, and nothing carries over.
+  assert.equal(buildDependencyKey(null, [OLD_IMAGE]), null)
+})
+
+test('a quarantine restarts when the digest under an approved tag changes', () => {
+  const existingPayload = { status: 'approved', sha: 'old', dependencyKey: buildDependencyKey(NODE_METADATA, [OLD_IMAGE]), checkedAt: '2026-11-20T10:00:00.000Z' }
+  const options = { existingPayload, sha: 'new', fallbackCheckedAt: '2026-11-28T10:00:00.000Z' }
+
+  assert.equal(resolveApprovalCheckedAt({ ...options, dependencyKey: buildDependencyKey(NODE_METADATA, [OLD_IMAGE]) }), '2026-11-20T10:00:00.000Z')
+  assert.equal(resolveApprovalCheckedAt({ ...options, dependencyKey: buildDependencyKey(NODE_METADATA, [NEW_IMAGE]) }), '2026-11-28T10:00:00.000Z')
+  // An approval written before digests were part of the key: a rebase starts
+  // over, a rerun on the same head does not.
+  const legacy = { ...existingPayload, dependencyKey: NODE_KEY }
+  assert.equal(resolveApprovalCheckedAt({ ...options, existingPayload: legacy, dependencyKey: buildDependencyKey(NODE_METADATA, [OLD_IMAGE]) }), '2026-11-28T10:00:00.000Z')
+  assert.equal(resolveApprovalCheckedAt({ ...options, existingPayload: legacy, sha: 'old', dependencyKey: buildDependencyKey(NODE_METADATA, [OLD_IMAGE]) }), '2026-11-20T10:00:00.000Z')
+})
+
+test('a verified rebuild waits from its first verified approval, not from an earlier rejection', () => {
+  const dependencyKey = buildDependencyKey(NODE_METADATA, [NEW_IMAGE])
+  const earlier = '2026-11-20T10:00:00.000Z'
+  const now = '2026-11-28T10:00:00.000Z'
+  const resolve = (existingPayload: Record<string, unknown>, sha = 'head'): string => resolveApprovalCheckedAt({
+    existingPayload,
+    sha,
+    dependencyKey,
+    verifiedRebuild: true,
+    fallbackCheckedAt: now
+  })
+  const verified = { status: 'approved', sha: 'head', dependencyKey, dependencyFileStatus: 'verified-rebuild', checkedAt: earlier }
+
+  // Rejected last week on this very head, verified today.
+  assert.equal(resolve({ status: 'rejected', sha: 'head', dependencyKey, dependencyFileStatus: 'digest-only-update', checkedAt: earlier }), now)
+  // Approved before, but not as a verified rebuild.
+  assert.equal(resolve({ ...verified, dependencyFileStatus: 'clear' }), now)
+  // Verified before: a rerun and a rebase both keep the wait.
+  assert.equal(resolve(verified), earlier)
+  assert.equal(resolve({ ...verified, sha: 'before-rebase' }), earlier)
+  // Verified before, for other content.
+  assert.equal(resolve({ ...verified, sha: 'before-rebase', dependencyKey: buildDependencyKey(NODE_METADATA, [OLD_IMAGE]) }), now)
+  // Without the flag the head alone is enough, as for every other update.
+  assert.equal(resolveApprovalCheckedAt({
+    existingPayload: { status: 'rejected', sha: 'head', dependencyKey, checkedAt: earlier },
+    sha: 'head',
+    dependencyKey,
+    fallbackCheckedAt: now
+  }), earlier)
+})
+
+test('the days added for a verified rebuild follow the same rule', () => {
+  const dependencyKey = buildDependencyKey(NODE_METADATA, [NEW_IMAGE])
+  const verified = { status: 'approved', sha: 'before-rebase', dependencyKey, dependencyFileStatus: 'verified-rebuild', cooldownDays: 5 }
+  const resolve = (existingPayload: Record<string, unknown>, detectedCooldownDays: number): number => resolveApprovalCooldownDays({
+    existingPayload,
+    sha: 'head',
+    dependencyKey,
+    verifiedRebuild: true,
+    detectedCooldownDays
+  })
+
+  // Sticky across a rebase, even when the input was lowered since.
+  assert.equal(resolve(verified, 2), 5)
+  assert.equal(resolve(verified, 7), 7)
+  // Nothing to inherit from a rejection or from other content.
+  assert.equal(resolve({ ...verified, status: 'rejected' }, 2), 2)
+  assert.equal(resolve({ ...verified, dependencyKey: 'other' }, 2), 2)
+})
+
+test('days recorded for a verified rebuild do not outlive the verdict', () => {
+  const dependencyKey = buildDependencyKey(NODE_METADATA, [NEW_IMAGE])
+  // Approved as a rebuild with two days added, three more for a missed cooldown.
+  const existingPayload = { status: 'approved', sha: 'head', dependencyKey, dependencyFileStatus: 'verified-rebuild', cooldownDays: 5, rebuildDays: 2 }
+  const rerun = (detectedCooldownDays: number, payload: Record<string, unknown> = existingPayload): number => resolveApprovalCooldownDays({
+    existingPayload: payload,
+    sha: 'head',
+    dependencyKey,
+    detectedCooldownDays
+  })
+
+  // A rerun that cannot verify the rebuild (the registry is down, say) keeps
+  // the cooldown days and drops the rebuild's.
+  assert.equal(rerun(0), 3)
+  assert.equal(rerun(4), 4)
+  assert.equal(rerun(0, { ...existingPayload, cooldownDays: 2 }), 0)
+  // A value the comment should never hold takes nothing away.
+  assert.equal(rerun(0, { ...existingPayload, rebuildDays: 'two' }), 5)
+  assert.equal(rerun(0, { ...existingPayload, rebuildDays: 9 }), 0)
+})
+
+test('parseDigestOnlyExtraDays defaults to two days and rejects anything but whole days', () => {
+  assert.equal(parseDigestOnlyExtraDays(undefined), 2)
+  assert.equal(parseDigestOnlyExtraDays(' '), 2)
+  assert.equal(parseDigestOnlyExtraDays('0'), 0)
+  assert.equal(parseDigestOnlyExtraDays('5'), 5)
+
+  for (const value of ['-1', '1.5', 'two', '9'.repeat(400)]) {
+    assert.throws(() => parseDigestOnlyExtraDays(value), /digest-only-extra-days must be a whole number of days/)
+  }
+})
+
+test('buildApprovalComment separates the two reasons for extra days and appends details', () => {
+  const options = {
+    status: 'approved',
+    sha: 'abc123',
+    reason: 'eligible',
+    packageEcosystem: 'docker',
+    updateType: 'version-update:semver-patch',
+    dependencyFileStatus: 'verified-rebuild'
+  }
+  const both = buildApprovalComment({ ...options, cooldownDays: 5, rebuildDays: 2, details: ['### Digest-only updates', '', '- evidence --> here'] })
+  const payload = parseApprovalComment(both)
+
+  // The cron reads the total; the split is for the reader.
+  assert.equal(payload?.cooldownDays, 5)
+  assert.equal(payload?.rebuildDays, 2)
+  assert.equal(getApprovalCooldownDays(payload), 5)
+  assert.equal(payload?.dependencyFileStatus, 'verified-rebuild')
+  assert.match(both, /- Cooldown: not applied by Dependabot, `3` day\(s\) added before the quarantine\n- Digest-only update: `2` day\(s\) added before the quarantine\n\n### Digest-only updates\n\n- evidence --> here$/)
+  assert.equal(isAutomationApprovalComment(both), true)
+
+  const rebuildOnly = buildApprovalComment({ ...options, cooldownDays: 2, rebuildDays: 2 })
+  assert.doesNotMatch(rebuildOnly, /Cooldown: not applied/)
+  assert.match(rebuildOnly, /- Digest-only update: `2` day\(s\) added before the quarantine$/)
+
+  // The split never claims more days than the total the cron enforces.
+  assert.equal(parseApprovalComment(buildApprovalComment({ ...options, cooldownDays: 1, rebuildDays: 2 }))?.rebuildDays, 1)
+
+  const plain = buildApprovalComment(options)
+  assert.equal(Object.hasOwn(parseApprovalComment(plain) ?? {}, 'rebuildDays'), false)
+  assert.doesNotMatch(plain, /Digest-only update/)
 })

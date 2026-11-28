@@ -9,10 +9,12 @@ import {
   checkChangedImageReferences,
   compareImageReferenceFile,
   formatImageReference,
+  imageDigestKeys,
   isTrustedImage,
   normalizeImageName,
   parseImageReference,
-  parseTrustedImages
+  parseTrustedImages,
+  resolveImageStatus
 } from '../src/lib/docker-images.ts'
 
 const OLD_DIGEST = `sha256:${'a'.repeat(64)}`
@@ -448,4 +450,63 @@ test('checkChangedImageReferences reports no-image-changes when nothing was comp
 
   assert.equal(result.status, 'no-image-changes')
   assert.equal(result.ok, false)
+})
+
+test('resolveImageStatus clears verified digest-only changes and nothing else', () => {
+  withRepo({ 'compose.dev.yaml': composeFile({ imgproxy: `docker.io/darthsim/imgproxy:latest@${OLD_DIGEST}` }) }, (repoDir, baseSha) => {
+    const repushedVersion = `docker.io/clamav/clamav:1.5.3-debian13-slim@${NEW_DIGEST}`
+    const repushedLatest = `docker.io/darthsim/imgproxy:latest@${NEW_DIGEST}`
+    writeFiles(repoDir, { 'compose.dev.yaml': composeFile({ imgproxy: repushedLatest, clamav: repushedVersion }) })
+
+    const result = checkChangedImageReferences({ baseSha, changedFiles: ['compose.dev.yaml'], trustedImages: ['*'], cwd: repoDir })
+
+    assert.deepEqual(result.digestOnlyChanges.map(change => [change.line, change.to.name]), [
+      [3, 'docker.io/darthsim/imgproxy'],
+      [6, 'docker.io/clamav/clamav']
+    ])
+    assert.equal(resolveImageStatus(result, () => false), 'digest-only-update')
+    assert.equal(resolveImageStatus(result, change => change.line === 3), 'digest-only-update')
+    // Both verified: the changes still count as changes, so this is not an
+    // empty pull request.
+    assert.equal(resolveImageStatus(result, () => true), 'clear')
+    // The result itself is what was found, whatever was verified later.
+    assert.equal(result.status, 'digest-only-update')
+  })
+})
+
+test('resolveImageStatus leaves an untrusted image in a grouped pull request rejected', () => {
+  withRepo({ 'compose.dev.yaml': composeFile() }, (repoDir, baseSha) => {
+    const repushed = `docker.io/clamav/clamav:1.5.3-debian13-slim@${NEW_DIGEST}`
+    writeFiles(repoDir, { 'compose.dev.yaml': composeFile({ imgproxy: IMGPROXY_NEW, clamav: repushed }) })
+
+    const result = checkChangedImageReferences({ baseSha, changedFiles: ['compose.dev.yaml'], trustedImages: ['clamav/clamav'], cwd: repoDir })
+
+    assert.equal(result.status, 'digest-only-update')
+    assert.equal(resolveImageStatus(result, () => true), 'untrusted-image')
+  })
+})
+
+test('imageDigestKeys names what every changed reference now points at', () => {
+  withRepo({ 'Dockerfile': dockerfile(), 'compose.dev.yaml': composeFile() }, (repoDir, baseSha) => {
+    const golang = `docker.io/library/golang:1.27.0-trixie@${NEW_DIGEST}`
+    writeFiles(repoDir, {
+      'Dockerfile': dockerfile({ builder: golang }),
+      'compose.dev.yaml': composeFile({ imgproxy: IMGPROXY_NEW, clamav: CLAMAV_NEW })
+    })
+
+    const result = checkChangedImageReferences({ baseSha, changedFiles: ['Dockerfile', 'compose.dev.yaml'], trustedImages: ['*'], cwd: repoDir })
+
+    assert.deepEqual(imageDigestKeys(result.changes), [
+      `docker.io/clamav/clamav:1.5.4-debian13-slim@${NEW_DIGEST}`,
+      `docker.io/darthsim/imgproxy:v4.0.17@${NEW_DIGEST}`,
+      `docker.io/library/golang:1.27.0-trixie@${NEW_DIGEST}`
+    ])
+    // The same reference on several lines is one key; the short and the full
+    // name of a repository are the same repository.
+    assert.deepEqual(imageDigestKeys([...result.changes, ...result.changes]), imageDigestKeys(result.changes))
+    assert.deepEqual(
+      imageDigestKeys([{ file: 'Dockerfile', line: 1, from: { name: 'node', tag: '26', digest: OLD_DIGEST }, to: { name: 'node', tag: '26', digest: NEW_DIGEST } }]),
+      [`docker.io/library/node:26@${NEW_DIGEST}`]
+    )
+  })
 })

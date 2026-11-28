@@ -4905,10 +4905,11 @@ function compareStrings(a, b) {
 var APPROVAL_MARKER_PREFIX = "<!-- dependabot-automation:approval ";
 var APPROVAL_CHECKED_AT_SLACK_MS = 5 * 60 * 1e3;
 var UNAPPLIED_COOLDOWN_NOTICE = "Cooldown could not be applied because no publication date was available from the registry.";
+var VERIFIED_REBUILD_STATUS = "verified-rebuild";
 function isDependencyUpdate(value) {
   return typeof value === "object" && value !== null && typeof value.dependencyName === "string";
 }
-function buildDependencyKey(updatedDependenciesJson) {
+function buildDependencyKey(updatedDependenciesJson, imageKeys = []) {
   if (!updatedDependenciesJson) {
     return null;
   }
@@ -4922,7 +4923,8 @@ function buildDependencyKey(updatedDependenciesJson) {
     return null;
   }
   const entries = parsed.map((dep) => `${dep.dependencyName}:${dep.prevVersion ?? ""}:${dep.newVersion ?? ""}`).sort(compareStrings);
-  return entries.join(",");
+  const key = entries.join(",");
+  return imageKeys.length > 0 ? `${key}|${imageKeys.join(",")}` : key;
 }
 function getApprovalCheckedAt(payload, comment) {
   if (typeof payload?.checkedAt !== "string") {
@@ -4940,21 +4942,24 @@ function getApprovalCheckedAt(payload, comment) {
   }
   return payload.checkedAt;
 }
-function isSameUpdate({ existingPayload, sha, dependencyKey: dependencyKey2 }) {
-  if (existingPayload?.sha === sha) {
-    return true;
+function isSameUpdate({ existingPayload, sha, dependencyKey: dependencyKey2, verifiedRebuild = false }) {
+  const sameHead = existingPayload?.sha === sha;
+  const sameApprovedVersions = Boolean(dependencyKey2) && existingPayload?.dependencyKey === dependencyKey2 && existingPayload?.status === "approved";
+  if (verifiedRebuild) {
+    return existingPayload?.status === "approved" && existingPayload.dependencyFileStatus === VERIFIED_REBUILD_STATUS && (sameHead || sameApprovedVersions);
   }
-  return Boolean(dependencyKey2) && existingPayload?.dependencyKey === dependencyKey2 && existingPayload?.status === "approved";
+  return sameHead || sameApprovedVersions;
 }
 function resolveApprovalCheckedAt({
   existingPayload,
   existingComment,
   sha,
   dependencyKey: dependencyKey2 = null,
+  verifiedRebuild = false,
   fallbackCheckedAt = (/* @__PURE__ */ new Date()).toISOString()
 }) {
   const checkedAt2 = getApprovalCheckedAt(existingPayload, existingComment);
-  if (checkedAt2 && isSameUpdate({ existingPayload, sha, dependencyKey: dependencyKey2 })) {
+  if (checkedAt2 && isSameUpdate({ existingPayload, sha, dependencyKey: dependencyKey2, verifiedRebuild })) {
     return checkedAt2;
   }
   return fallbackCheckedAt;
@@ -4966,16 +4971,19 @@ function hasUnappliedCooldownNotice(body) {
   const text = body.replace(/^[ \t]*>[ \t]?/gm, "").replace(/\s+/g, " ").toLowerCase();
   return text.includes(UNAPPLIED_COOLDOWN_NOTICE.toLowerCase());
 }
-function parseFallbackCooldownDays(raw) {
+function parseWholeDays(raw, input, fallback) {
   const value = (raw ?? "").trim();
   if (value === "") {
-    return 3;
+    return fallback;
   }
   const days = /^\d+$/.test(value) ? Number.parseInt(value, 10) : Number.NaN;
   if (!Number.isSafeInteger(days)) {
-    throw new Error(`fallback-cooldown-days must be a whole number of days, got "${value}"`);
+    throw new Error(`${input} must be a whole number of days, got "${value}"`);
   }
   return days;
+}
+function parseFallbackCooldownDays(raw) {
+  return parseWholeDays(raw, "fallback-cooldown-days", 3);
 }
 function getApprovalCooldownDays(payload) {
   const value = payload?.cooldownDays;
@@ -4984,6 +4992,10 @@ function getApprovalCooldownDays(payload) {
   }
   return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
 }
+function recordedRebuildDays(payload) {
+  const value = payload?.rebuildDays;
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : 0;
+}
 function requiredApprovalAgeDays({ quarantineDays: quarantineDays2, cooldownDays: cooldownDays2 }) {
   return quarantineDays2 + cooldownDays2;
 }
@@ -4991,12 +5003,15 @@ function resolveApprovalCooldownDays({
   existingPayload,
   sha,
   dependencyKey: dependencyKey2 = null,
+  verifiedRebuild = false,
   detectedCooldownDays
 }) {
-  if (!isSameUpdate({ existingPayload, sha, dependencyKey: dependencyKey2 })) {
+  if (!isSameUpdate({ existingPayload, sha, dependencyKey: dependencyKey2, verifiedRebuild })) {
     return detectedCooldownDays;
   }
-  return Math.max(getApprovalCooldownDays(existingPayload) ?? 0, detectedCooldownDays);
+  const recordedDays = getApprovalCooldownDays(existingPayload) ?? 0;
+  const rebuildDays = verifiedRebuild ? 0 : Math.min(recordedRebuildDays(existingPayload), recordedDays);
+  return Math.max(recordedDays - rebuildDays, detectedCooldownDays);
 }
 function buildApprovalComment({
   status,
@@ -5008,10 +5023,14 @@ function buildApprovalComment({
   lockfileStatus,
   dependencyKey: dependencyKey2 = null,
   checkedAt: checkedAt2 = (/* @__PURE__ */ new Date()).toISOString(),
-  cooldownDays: cooldownDays2 = 0
+  cooldownDays: cooldownDays2 = 0,
+  rebuildDays = 0,
+  details = []
 }) {
   const resolvedDependencyFileStatus = dependencyFileStatus || lockfileStatus || "skipped";
   const resolvedLockfileStatus = lockfileStatus || resolvedDependencyFileStatus;
+  const digestOnlyDays = Math.min(rebuildDays, cooldownDays2);
+  const missedCooldownDays = cooldownDays2 - digestOnlyDays;
   const payload = JSON.stringify({
     status,
     sha,
@@ -5023,7 +5042,8 @@ function buildApprovalComment({
     dependencyKey: dependencyKey2,
     checkedAt: checkedAt2,
     // Only written when set, so every other approval keeps its earlier shape.
-    ...cooldownDays2 > 0 ? { cooldownDays: cooldownDays2 } : {}
+    ...cooldownDays2 > 0 ? { cooldownDays: cooldownDays2 } : {},
+    ...digestOnlyDays > 0 ? { rebuildDays: digestOnlyDays } : {}
   });
   const humanStatus = status === "approved" ? "approved" : "not approved";
   return [
@@ -5039,7 +5059,9 @@ function buildApprovalComment({
     `- Dependency file status: \`${resolvedDependencyFileStatus}\``,
     `- Lockfile status: \`${resolvedLockfileStatus}\``,
     `- Checked at: \`${checkedAt2}\``,
-    ...cooldownDays2 > 0 ? [`- Cooldown: not applied by Dependabot, \`${cooldownDays2}\` day(s) added before the quarantine`] : []
+    ...missedCooldownDays > 0 ? [`- Cooldown: not applied by Dependabot, \`${missedCooldownDays}\` day(s) added before the quarantine`] : [],
+    ...digestOnlyDays > 0 ? [`- Digest-only update: \`${digestOnlyDays}\` day(s) added before the quarantine`] : [],
+    ...details.length > 0 ? ["", ...details] : []
   ].join("\n");
 }
 function parseApprovalComment(body) {
@@ -5367,6 +5389,9 @@ function imageCheckStatus({ errors, invalidTrustedImages, violations, unpinnedIm
   }
   return "clear";
 }
+function describeChange(change) {
+  return `${change.file}:${change.line}: ${formatImageReference(change.to)}`;
+}
 function checkChangedImageReferences({ baseSha, changedFiles: changedFiles2, trustedImages, cwd = process.cwd() }) {
   const trusted = parseTrustedImages(trustedImages);
   const changes = [];
@@ -5382,8 +5407,9 @@ function checkChangedImageReferences({ baseSha, changedFiles: changedFiles2, tru
     changes.push(...comparison.changes);
     violations.push(...comparison.violations);
   }
-  const unpinnedImages = changes.filter((change) => change.to.digest === null).map((change) => `${change.file}:${change.line}: ${formatImageReference(change.to)}`);
-  const digestOnlyUpdates = changes.filter((change) => change.from.tag === change.to.tag).map((change) => `${change.file}:${change.line}: ${formatImageReference(change.to)}`);
+  const unpinnedImages = changes.filter((change) => change.to.digest === null).map(describeChange);
+  const digestOnlyChanges = changes.filter((change) => change.from.tag === change.to.tag);
+  const digestOnlyUpdates = digestOnlyChanges.map(describeChange);
   const untrustedImages = [...new Set(
     changes.filter((change) => !isTrustedImage(change.to.name, trusted)).map((change) => normalizeImageName(change.to.name))
   )].sort(compareStrings);
@@ -5394,6 +5420,7 @@ function checkChangedImageReferences({ baseSha, changedFiles: changedFiles2, tru
     violations,
     unpinnedImages,
     digestOnlyUpdates,
+    digestOnlyChanges,
     untrustedImages
   };
   const status = imageCheckStatus(result);

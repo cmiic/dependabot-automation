@@ -1,0 +1,388 @@
+import { createHash } from 'node:crypto'
+import { Readable, pipeline } from 'node:stream'
+import { createGunzip } from 'node:zlib'
+
+// What an image layer says about one path, without its modification time: two
+// builds of the same Dockerfile write the same files at different moments.
+export interface TarEntry {
+  path: string
+  type: TarEntryType
+  mode: number
+  uid: number
+  gid: number
+  linkTarget: string
+  // `major:minor` for a character or block device, empty otherwise.
+  device: string
+  size: number
+  // SHA-256 of the content of a regular file, empty for every other type.
+  sha256: string
+  // Extended attributes (file capabilities live here), value hex-encoded.
+  xattrs: Record<string, string>
+}
+
+export type TarEntryType = 'file' | 'hardlink' | 'symlink' | 'char-device' | 'block-device' | 'directory' | 'fifo'
+
+export interface TarLimits {
+  maxUncompressedBytes: number
+  maxEntries: number
+}
+
+export class TarError extends Error {}
+
+const BLOCK = 512
+// A path or a set of extended attributes; far more than any real layer needs,
+// and small enough that a hostile header cannot exhaust memory.
+const MAX_METADATA_BYTES = 1024 * 1024
+const DEFAULT_LIMITS: TarLimits = {
+  maxUncompressedBytes: 8 * 1024 * 1024 * 1024,
+  maxEntries: 1_000_000
+}
+const XATTR_PREFIXES = ['SCHILY.xattr.', 'LIBARCHIVE.xattr.']
+const ENTRY_TYPES: Record<string, TarEntryType> = {
+  '0': 'file',
+  '\0': 'file',
+  '7': 'file',
+  '1': 'hardlink',
+  '2': 'symlink',
+  '3': 'char-device',
+  '4': 'block-device',
+  '5': 'directory',
+  '6': 'fifo'
+}
+
+class ByteReader {
+  private readonly iterator: AsyncIterator<Uint8Array>
+  private readonly maxBytes: number
+  private chunk: Uint8Array = new Uint8Array(0)
+  private offset = 0
+  private consumed = 0
+
+  constructor (source: AsyncIterable<Uint8Array>, maxBytes: number) {
+    this.iterator = source[Symbol.asyncIterator]()
+    this.maxBytes = maxBytes
+  }
+
+  private async fill (): Promise<boolean> {
+    while (this.offset >= this.chunk.length) {
+      const next = await this.iterator.next()
+
+      if (next.done) {
+        return false
+      }
+
+      this.chunk = next.value
+      this.offset = 0
+    }
+
+    return true
+  }
+
+  private count (bytes: number): void {
+    this.consumed += bytes
+
+    if (this.consumed > this.maxBytes) {
+      throw new TarError('archive exceeds the uncompressed size limit')
+    }
+  }
+
+  async consume (length: number, sink?: (piece: Uint8Array) => void): Promise<void> {
+    let remaining = length
+
+    while (remaining > 0) {
+      if (!(await this.fill())) {
+        throw new TarError('truncated archive')
+      }
+
+      const take = Math.min(remaining, this.chunk.length - this.offset)
+      sink?.(this.chunk.subarray(this.offset, this.offset + take))
+      this.offset += take
+      remaining -= take
+      this.count(take)
+    }
+  }
+
+  async read (length: number): Promise<Buffer> {
+    const buffer = Buffer.alloc(length)
+    let filled = 0
+
+    await this.consume(length, (piece) => {
+      buffer.set(piece, filled)
+      filled += piece.length
+    })
+
+    return buffer
+  }
+
+  // Null at a clean end of input, where a header would start.
+  async readBlock (): Promise<Buffer | null> {
+    return (await this.fill()) ? this.read(BLOCK) : null
+  }
+
+  // Reads to the end without keeping anything. The source verifies its digest
+  // as its last step, so stopping at the end-of-archive marker would skip that.
+  async drain (): Promise<void> {
+    while (await this.fill()) {
+      this.count(this.chunk.length - this.offset)
+      this.offset = this.chunk.length
+    }
+  }
+}
+
+function fieldBytes (block: Buffer, start: number, length: number): Buffer {
+  const field = block.subarray(start, start + length)
+  const end = field.indexOf(0)
+
+  return end === -1 ? field : field.subarray(0, end)
+}
+
+// Lossless for any byte sequence: two different names never decode to the same
+// string, which a replacement character would allow.
+function decodeText (bytes: Uint8Array): string {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  } catch {
+    return Buffer.from(bytes).toString('latin1').replaceAll(/[\u0080-ÿ]/g, char => `\\x${char.codePointAt(0)?.toString(16)}`)
+  }
+}
+
+function parseNumber (block: Buffer, start: number, length: number): number {
+  const field = block.subarray(start, start + length)
+
+  // GNU base-256: the high bit marks a big-endian binary number.
+  if ((field[0] & 0x80) !== 0) {
+    let value = BigInt(field[0] & 0x7f)
+
+    for (const byte of field.subarray(1)) {
+      value = (value << 8n) | BigInt(byte)
+    }
+
+    if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new TarError('number out of range')
+    }
+
+    return Number(value)
+  }
+
+  const text = fieldBytes(block, start, length).toString('latin1').trim()
+
+  if (text === '') {
+    return 0
+  }
+
+  if (!/^[0-7]+$/.test(text)) {
+    throw new TarError(`invalid number field: ${JSON.stringify(text)}`)
+  }
+
+  return Number.parseInt(text, 8)
+}
+
+function verifyChecksum (block: Buffer): void {
+  let sum = 0
+
+  for (const [index, byte] of block.entries()) {
+    sum += index >= 148 && index < 156 ? 0x20 : byte
+  }
+
+  if (sum !== parseNumber(block, 148, 8)) {
+    throw new TarError('header checksum mismatch')
+  }
+}
+
+function parsePaxRecords (data: Buffer): Map<string, Buffer> {
+  const records = new Map<string, Buffer>()
+  let position = 0
+
+  while (position < data.length) {
+    const space = data.indexOf(0x20, position)
+    const length = space === -1 ? Number.NaN : Number(data.subarray(position, space).toString('latin1'))
+
+    if (!Number.isInteger(length) || length <= space - position + 1 || position + length > data.length || data[position + length - 1] !== 0x0a) {
+      throw new TarError('invalid pax record')
+    }
+
+    const record = data.subarray(space + 1, position + length - 1)
+    const equals = record.indexOf(0x3d)
+
+    if (equals === -1) {
+      throw new TarError('invalid pax record')
+    }
+
+    records.set(record.subarray(0, equals).toString('utf8'), record.subarray(equals + 1))
+    position += length
+  }
+
+  return records
+}
+
+function paxInteger (value: Buffer, name: string): number {
+  const text = value.toString('latin1')
+  const parsed = /^\d+$/.test(text) ? Number(text) : Number.NaN
+
+  if (!Number.isSafeInteger(parsed)) {
+    throw new TarError(`invalid pax ${name}: ${JSON.stringify(text)}`)
+  }
+
+  return parsed
+}
+
+interface Overrides {
+  path?: string
+  linkTarget?: string
+  size?: number
+  uid?: number
+  gid?: number
+  xattrs: Record<string, string>
+}
+
+function applyPaxRecords (overrides: Overrides, records: Map<string, Buffer>): void {
+  for (const [key, value] of records) {
+    if (key === 'path') {
+      overrides.path = decodeText(value)
+    } else if (key === 'linkpath') {
+      overrides.linkTarget = decodeText(value)
+    } else if (key === 'size') {
+      overrides.size = paxInteger(value, key)
+    } else if (key === 'uid') {
+      overrides.uid = paxInteger(value, key)
+    } else if (key === 'gid') {
+      overrides.gid = paxInteger(value, key)
+    } else if (XATTR_PREFIXES.some(prefix => key.startsWith(prefix))) {
+      overrides.xattrs[key] = value.toString('hex')
+    }
+  }
+}
+
+function padding (size: number): number {
+  return (BLOCK - (size % BLOCK)) % BLOCK
+}
+
+async function readMetadata (reader: ByteReader, size: number): Promise<Buffer> {
+  if (size > MAX_METADATA_BYTES) {
+    throw new TarError('extended header exceeds the size limit')
+  }
+
+  const data = await reader.read(size)
+  await reader.consume(padding(size))
+
+  return data
+}
+
+function trimAtNul (data: Buffer): Buffer {
+  const end = data.indexOf(0)
+
+  return end === -1 ? data : data.subarray(0, end)
+}
+
+function headerPath (block: Buffer): string {
+  const name = decodeText(fieldBytes(block, 0, 100))
+  // Only the POSIX format keeps a path prefix there; GNU reuses those bytes.
+  const posix = block.subarray(257, 263).toString('latin1') === 'ustar\0'
+  const prefix = posix ? decodeText(fieldBytes(block, 345, 155)) : ''
+
+  return prefix === '' ? name : `${prefix}/${name}`
+}
+
+export async function* readTarEntries (source: AsyncIterable<Uint8Array>, limits: Partial<TarLimits> = {}): AsyncGenerator<TarEntry> {
+  const { maxUncompressedBytes, maxEntries } = { ...DEFAULT_LIMITS, ...limits }
+  const reader = new ByteReader(source, maxUncompressedBytes)
+  let overrides: Overrides = { xattrs: {} }
+  let entries = 0
+
+  for (;;) {
+    const block = await reader.readBlock()
+
+    // The archive ends at a block of zeros, or where the input does.
+    if (block === null || block.every(byte => byte === 0)) {
+      await reader.drain()
+
+      return
+    }
+
+    verifyChecksum(block)
+
+    const flag = String.fromCodePoint(block[156])
+    const headerSize = parseNumber(block, 124, 12)
+
+    if (flag === 'x') {
+      applyPaxRecords(overrides, parsePaxRecords(await readMetadata(reader, headerSize)))
+      continue
+    }
+
+    if (flag === 'g') {
+      // Global records set defaults such as a comment; nothing an image layer
+      // carries a path or an owner in.
+      await readMetadata(reader, headerSize)
+      continue
+    }
+
+    if (flag === 'L' || flag === 'K') {
+      const value = decodeText(trimAtNul(await readMetadata(reader, headerSize)))
+
+      if (flag === 'L') {
+        overrides.path = value
+      } else {
+        overrides.linkTarget = value
+      }
+
+      continue
+    }
+
+    const type = ENTRY_TYPES[flag]
+
+    if (type === undefined) {
+      throw new TarError(`unsupported entry type ${JSON.stringify(flag)}`)
+    }
+
+    entries += 1
+
+    if (entries > maxEntries) {
+      throw new TarError('archive exceeds the entry limit')
+    }
+
+    const size = overrides.size ?? headerSize
+    let sha256 = ''
+
+    if (type === 'file') {
+      const hash = createHash('sha256')
+      await reader.consume(size, piece => hash.update(piece))
+      await reader.consume(padding(size))
+      sha256 = hash.digest('hex')
+    } else if (size !== 0) {
+      throw new TarError(`${type} entry with content`)
+    }
+
+    yield {
+      path: overrides.path ?? headerPath(block),
+      type,
+      mode: parseNumber(block, 100, 8) & 0o7777,
+      uid: overrides.uid ?? parseNumber(block, 108, 8),
+      gid: overrides.gid ?? parseNumber(block, 116, 8),
+      linkTarget: overrides.linkTarget ?? decodeText(fieldBytes(block, 157, 100)),
+      device: type === 'char-device' || type === 'block-device'
+        ? `${parseNumber(block, 329, 8)}:${parseNumber(block, 337, 8)}`
+        : '',
+      size: type === 'file' ? size : 0,
+      sha256,
+      xattrs: overrides.xattrs
+    }
+
+    overrides = { xattrs: {} }
+  }
+}
+
+// Reads a gzip-compressed layer to its end. An error from the source -- a
+// digest that does not match, a size limit -- surfaces here as a rejection.
+export async function readGzipLayerEntries (source: AsyncIterable<Uint8Array>, limits: Partial<TarLimits> = {}): Promise<TarEntry[]> {
+  const gunzip = createGunzip()
+  const entries: TarEntry[] = []
+
+  // pipeline forwards a failure of the source into the gunzip stream; the loop
+  // below is what reports it.
+  pipeline(Readable.from(source), gunzip, () => {})
+
+  for await (const entry of readTarEntries(gunzip, limits)) {
+    entries.push(entry)
+  }
+
+  return entries
+}
