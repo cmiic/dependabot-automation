@@ -4942,10 +4942,10 @@ function getApprovalCheckedAt(payload, comment) {
   }
   return payload.checkedAt;
 }
-function isSameUpdate({ existingPayload, sha, dependencyKey: dependencyKey2, verifiedRebuild = false }) {
+function isSameUpdate({ existingPayload, sha, dependencyKey: dependencyKey2, verifiedRebuild: verifiedRebuild2 = false }) {
   const sameHead = existingPayload?.sha === sha;
   const sameApprovedVersions = Boolean(dependencyKey2) && existingPayload?.dependencyKey === dependencyKey2 && existingPayload?.status === "approved";
-  if (verifiedRebuild) {
+  if (verifiedRebuild2) {
     return existingPayload?.status === "approved" && existingPayload.dependencyFileStatus === VERIFIED_REBUILD_STATUS && (sameHead || sameApprovedVersions);
   }
   return sameHead || sameApprovedVersions;
@@ -4955,11 +4955,11 @@ function resolveApprovalCheckedAt({
   existingComment,
   sha,
   dependencyKey: dependencyKey2 = null,
-  verifiedRebuild = false,
+  verifiedRebuild: verifiedRebuild2 = false,
   fallbackCheckedAt = (/* @__PURE__ */ new Date()).toISOString()
 }) {
   const checkedAt2 = getApprovalCheckedAt(existingPayload, existingComment);
-  if (checkedAt2 && isSameUpdate({ existingPayload, sha, dependencyKey: dependencyKey2, verifiedRebuild })) {
+  if (checkedAt2 && isSameUpdate({ existingPayload, sha, dependencyKey: dependencyKey2, verifiedRebuild: verifiedRebuild2 })) {
     return checkedAt2;
   }
   return fallbackCheckedAt;
@@ -4985,6 +4985,9 @@ function parseWholeDays(raw, input, fallback) {
 function parseFallbackCooldownDays(raw) {
   return parseWholeDays(raw, "fallback-cooldown-days", 3);
 }
+function parseDigestOnlyExtraDays(raw) {
+  return parseWholeDays(raw, "digest-only-extra-days", 2);
+}
 function getApprovalCooldownDays(payload) {
   const value = payload?.cooldownDays;
   if (value === void 0) {
@@ -5003,15 +5006,15 @@ function resolveApprovalCooldownDays({
   existingPayload,
   sha,
   dependencyKey: dependencyKey2 = null,
-  verifiedRebuild = false,
+  verifiedRebuild: verifiedRebuild2 = false,
   detectedCooldownDays
 }) {
-  if (!isSameUpdate({ existingPayload, sha, dependencyKey: dependencyKey2, verifiedRebuild })) {
+  if (!isSameUpdate({ existingPayload, sha, dependencyKey: dependencyKey2, verifiedRebuild: verifiedRebuild2 })) {
     return detectedCooldownDays;
   }
   const recordedDays = getApprovalCooldownDays(existingPayload) ?? 0;
-  const rebuildDays = verifiedRebuild ? 0 : Math.min(recordedRebuildDays(existingPayload), recordedDays);
-  return Math.max(recordedDays - rebuildDays, detectedCooldownDays);
+  const rebuildDays2 = verifiedRebuild2 ? 0 : Math.min(recordedRebuildDays(existingPayload), recordedDays);
+  return Math.max(recordedDays - rebuildDays2, detectedCooldownDays);
 }
 function buildApprovalComment({
   status,
@@ -5024,12 +5027,12 @@ function buildApprovalComment({
   dependencyKey: dependencyKey2 = null,
   checkedAt: checkedAt2 = (/* @__PURE__ */ new Date()).toISOString(),
   cooldownDays: cooldownDays2 = 0,
-  rebuildDays = 0,
+  rebuildDays: rebuildDays2 = 0,
   details = []
 }) {
   const resolvedDependencyFileStatus = dependencyFileStatus || lockfileStatus || "skipped";
   const resolvedLockfileStatus = lockfileStatus || resolvedDependencyFileStatus;
-  const digestOnlyDays = Math.min(rebuildDays, cooldownDays2);
+  const digestOnlyDays = Math.min(rebuildDays2, cooldownDays2);
   const missedCooldownDays = cooldownDays2 - digestOnlyDays;
   const payload = JSON.stringify({
     status,
@@ -5392,6 +5395,15 @@ function imageCheckStatus({ errors, invalidTrustedImages, violations, unpinnedIm
 function describeChange(change) {
   return `${change.file}:${change.line}: ${formatImageReference(change.to)}`;
 }
+function resolveImageStatus(result, isVerified) {
+  return imageCheckStatus({
+    ...result,
+    digestOnlyUpdates: result.digestOnlyChanges.filter((change) => !isVerified(change)).map(describeChange)
+  });
+}
+function imageDigestKeys(changes) {
+  return [...new Set(changes.map(({ to }) => `${normalizeImageName(to.name)}:${to.tag ?? ""}@${to.digest ?? ""}`))].sort(compareStrings);
+}
 function checkChangedImageReferences({ baseSha, changedFiles: changedFiles2, trustedImages, cwd = process.cwd() }) {
   const trusted = parseTrustedImages(trustedImages);
   const changes = [];
@@ -5620,6 +5632,1058 @@ var GitHubClient = class {
     return this.request("PATCH", `/repos/${this.owner}/${this.repo}/issues/comments/${commentId}`, {
       body
     });
+  }
+};
+
+// src/lib/tar-entries.ts
+import { createHash } from "node:crypto";
+import { Readable, pipeline } from "node:stream";
+import { createGunzip } from "node:zlib";
+var TarError = class extends Error {
+};
+var BLOCK = 512;
+var MAX_METADATA_BYTES = 1024 * 1024;
+var DEFAULT_LIMITS = {
+  maxUncompressedBytes: 8 * 1024 * 1024 * 1024,
+  maxEntries: 1e6
+};
+var XATTR_PREFIXES = ["SCHILY.xattr.", "LIBARCHIVE.xattr."];
+var ENTRY_TYPES = {
+  "0": "file",
+  "\0": "file",
+  "7": "file",
+  "1": "hardlink",
+  "2": "symlink",
+  "3": "char-device",
+  "4": "block-device",
+  "5": "directory",
+  "6": "fifo"
+};
+var ByteReader = class {
+  iterator;
+  maxBytes;
+  chunk = new Uint8Array(0);
+  offset = 0;
+  consumed = 0;
+  constructor(source, maxBytes) {
+    this.iterator = source[Symbol.asyncIterator]();
+    this.maxBytes = maxBytes;
+  }
+  async fill() {
+    while (this.offset >= this.chunk.length) {
+      const next = await this.iterator.next();
+      if (next.done) {
+        return false;
+      }
+      this.chunk = next.value;
+      this.offset = 0;
+    }
+    return true;
+  }
+  count(bytes) {
+    this.consumed += bytes;
+    if (this.consumed > this.maxBytes) {
+      throw new TarError("archive exceeds the uncompressed size limit");
+    }
+  }
+  async consume(length, sink) {
+    let remaining = length;
+    while (remaining > 0) {
+      if (!await this.fill()) {
+        throw new TarError("truncated archive");
+      }
+      const take = Math.min(remaining, this.chunk.length - this.offset);
+      sink?.(this.chunk.subarray(this.offset, this.offset + take));
+      this.offset += take;
+      remaining -= take;
+      this.count(take);
+    }
+  }
+  async read(length) {
+    const buffer = Buffer.alloc(length);
+    let filled = 0;
+    await this.consume(length, (piece) => {
+      buffer.set(piece, filled);
+      filled += piece.length;
+    });
+    return buffer;
+  }
+  // Null at a clean end of input, where a header would start.
+  async readBlock() {
+    return await this.fill() ? this.read(BLOCK) : null;
+  }
+  // Reads to the end without keeping anything. The source verifies its digest
+  // as its last step, so stopping at the end-of-archive marker would skip that.
+  async drain() {
+    while (await this.fill()) {
+      this.count(this.chunk.length - this.offset);
+      this.offset = this.chunk.length;
+    }
+  }
+};
+function fieldBytes(block, start, length) {
+  const field = block.subarray(start, start + length);
+  const end = field.indexOf(0);
+  return end === -1 ? field : field.subarray(0, end);
+}
+function decodeText(bytes) {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return Buffer.from(bytes).toString("latin1").replaceAll(/[\u0080-ÿ]/g, (char) => `\\x${char.codePointAt(0)?.toString(16)}`);
+  }
+}
+function parseNumber(block, start, length) {
+  const field = block.subarray(start, start + length);
+  if ((field[0] & 128) !== 0) {
+    let value = BigInt(field[0] & 127);
+    for (const byte of field.subarray(1)) {
+      value = value << 8n | BigInt(byte);
+    }
+    if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new TarError("number out of range");
+    }
+    return Number(value);
+  }
+  const text = fieldBytes(block, start, length).toString("latin1").trim();
+  if (text === "") {
+    return 0;
+  }
+  if (!/^[0-7]+$/.test(text)) {
+    throw new TarError(`invalid number field: ${JSON.stringify(text)}`);
+  }
+  return Number.parseInt(text, 8);
+}
+function verifyChecksum(block) {
+  let sum = 0;
+  for (const [index, byte] of block.entries()) {
+    sum += index >= 148 && index < 156 ? 32 : byte;
+  }
+  if (sum !== parseNumber(block, 148, 8)) {
+    throw new TarError("header checksum mismatch");
+  }
+}
+function parsePaxRecords(data) {
+  const records = /* @__PURE__ */ new Map();
+  let position = 0;
+  while (position < data.length) {
+    const space = data.indexOf(32, position);
+    const length = space === -1 ? Number.NaN : Number(data.subarray(position, space).toString("latin1"));
+    if (!Number.isInteger(length) || length <= space - position + 1 || position + length > data.length || data[position + length - 1] !== 10) {
+      throw new TarError("invalid pax record");
+    }
+    const record = data.subarray(space + 1, position + length - 1);
+    const equals = record.indexOf(61);
+    if (equals === -1) {
+      throw new TarError("invalid pax record");
+    }
+    records.set(record.subarray(0, equals).toString("utf8"), record.subarray(equals + 1));
+    position += length;
+  }
+  return records;
+}
+function paxInteger(value, name) {
+  const text = value.toString("latin1");
+  const parsed = /^\d+$/.test(text) ? Number(text) : Number.NaN;
+  if (!Number.isSafeInteger(parsed)) {
+    throw new TarError(`invalid pax ${name}: ${JSON.stringify(text)}`);
+  }
+  return parsed;
+}
+function applyPaxRecords(overrides, records) {
+  for (const [key, value] of records) {
+    if (key === "path") {
+      overrides.path = decodeText(value);
+    } else if (key === "linkpath") {
+      overrides.linkTarget = decodeText(value);
+    } else if (key === "size") {
+      overrides.size = paxInteger(value, key);
+    } else if (key === "uid") {
+      overrides.uid = paxInteger(value, key);
+    } else if (key === "gid") {
+      overrides.gid = paxInteger(value, key);
+    } else if (XATTR_PREFIXES.some((prefix) => key.startsWith(prefix))) {
+      overrides.xattrs[key] = value.toString("hex");
+    }
+  }
+}
+function padding(size) {
+  return (BLOCK - size % BLOCK) % BLOCK;
+}
+async function readMetadata(reader, size) {
+  if (size > MAX_METADATA_BYTES) {
+    throw new TarError("extended header exceeds the size limit");
+  }
+  const data = await reader.read(size);
+  await reader.consume(padding(size));
+  return data;
+}
+function trimAtNul(data) {
+  const end = data.indexOf(0);
+  return end === -1 ? data : data.subarray(0, end);
+}
+function headerPath(block) {
+  const name = decodeText(fieldBytes(block, 0, 100));
+  const posix = block.subarray(257, 263).toString("latin1") === "ustar\0";
+  const prefix = posix ? decodeText(fieldBytes(block, 345, 155)) : "";
+  return prefix === "" ? name : `${prefix}/${name}`;
+}
+async function* readTarEntries(source, limits = {}) {
+  const { maxUncompressedBytes, maxEntries } = { ...DEFAULT_LIMITS, ...limits };
+  const reader = new ByteReader(source, maxUncompressedBytes);
+  let overrides = { xattrs: {} };
+  let entries = 0;
+  for (; ; ) {
+    const block = await reader.readBlock();
+    if (block === null || block.every((byte) => byte === 0)) {
+      await reader.drain();
+      return;
+    }
+    verifyChecksum(block);
+    const flag = String.fromCodePoint(block[156]);
+    const headerSize = parseNumber(block, 124, 12);
+    if (flag === "x") {
+      applyPaxRecords(overrides, parsePaxRecords(await readMetadata(reader, headerSize)));
+      continue;
+    }
+    if (flag === "g") {
+      await readMetadata(reader, headerSize);
+      continue;
+    }
+    if (flag === "L" || flag === "K") {
+      const value = decodeText(trimAtNul(await readMetadata(reader, headerSize)));
+      if (flag === "L") {
+        overrides.path = value;
+      } else {
+        overrides.linkTarget = value;
+      }
+      continue;
+    }
+    const type = ENTRY_TYPES[flag];
+    if (type === void 0) {
+      throw new TarError(`unsupported entry type ${JSON.stringify(flag)}`);
+    }
+    entries += 1;
+    if (entries > maxEntries) {
+      throw new TarError("archive exceeds the entry limit");
+    }
+    const size = overrides.size ?? headerSize;
+    let sha256 = "";
+    if (type === "file") {
+      const hash = createHash("sha256");
+      await reader.consume(size, (piece) => hash.update(piece));
+      await reader.consume(padding(size));
+      sha256 = hash.digest("hex");
+    } else if (size !== 0) {
+      throw new TarError(`${type} entry with content`);
+    }
+    yield {
+      path: overrides.path ?? headerPath(block),
+      type,
+      mode: parseNumber(block, 100, 8) & 4095,
+      uid: overrides.uid ?? parseNumber(block, 108, 8),
+      gid: overrides.gid ?? parseNumber(block, 116, 8),
+      linkTarget: overrides.linkTarget ?? decodeText(fieldBytes(block, 157, 100)),
+      device: type === "char-device" || type === "block-device" ? `${parseNumber(block, 329, 8)}:${parseNumber(block, 337, 8)}` : "",
+      size: type === "file" ? size : 0,
+      sha256,
+      xattrs: overrides.xattrs
+    };
+    overrides = { xattrs: {} };
+  }
+}
+async function readGzipLayerEntries(source, limits = {}) {
+  const gunzip = createGunzip();
+  const entries = [];
+  pipeline(Readable.from(source), gunzip, () => {
+  });
+  for await (const entry of readTarEntries(gunzip, limits)) {
+    entries.push(entry);
+  }
+  return entries;
+}
+
+// src/lib/image-rebuild.ts
+var EvidenceError = class extends Error {
+};
+var SINGLE_PLATFORM = "single manifest";
+var PREFERRED_PLATFORM = "linux/amd64";
+var DIGEST2 = /^sha256:[0-9a-f]{64}$/;
+var CREATED = "org.opencontainers.image.created";
+var GZIP_LAYER_TYPES = /* @__PURE__ */ new Set([
+  "application/vnd.oci.image.layer.v1.tar+gzip",
+  "application/vnd.docker.image.rootfs.diff.tar.gzip"
+]);
+var SBOM_PREDICATE = "https://spdx.dev/Document";
+var MAX_SBOM_BYTES = 32 * 1024 * 1024;
+var MAX_LISTED_PATHS = 30;
+var MAX_LISTED_PACKAGES = 30;
+var MAX_DETAILS_LENGTH = 2e4;
+var BOOKKEEPING_FILES = /* @__PURE__ */ new Set([
+  "etc/ld.so.cache",
+  "etc/shadow",
+  "etc/shadow-",
+  "var/cache/ldconfig/aux-cache",
+  "var/lib/dpkg/status",
+  "var/lib/dpkg/status-old"
+]);
+var BOOKKEEPING_TREES = ["var/cache/debconf/", "var/log/"];
+function asRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? value : null;
+}
+function asString(value) {
+  return typeof value === "string" && value !== "" ? value : null;
+}
+function shortDigest(digest) {
+  return digest === null ? "none" : `${digest.slice(0, 19)}\u2026`;
+}
+function stableStringify(value) {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(",")}]`;
+  }
+  const record = asRecord(value);
+  if (record === null) {
+    return JSON.stringify(value) ?? "null";
+  }
+  return `{${Object.keys(record).sort(compareStrings).map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`).join(",")}}`;
+}
+function platformKey(platform) {
+  const record = asRecord(platform);
+  if (record === null) {
+    return "unknown";
+  }
+  const variant = asString(record.variant);
+  const osVersion = asString(record["os.version"]);
+  return `${asString(record.os) ?? "unknown"}/${asString(record.architecture) ?? "unknown"}${variant ? `/${variant}` : ""}${osVersion ? `@${osVersion}` : ""}`;
+}
+function listPlatforms(top) {
+  const list = { single: false, platforms: /* @__PURE__ */ new Map(), attestations: /* @__PURE__ */ new Map(), duplicates: [] };
+  if (!Array.isArray(top.body.manifests)) {
+    list.single = true;
+    list.platforms.set(SINGLE_PLATFORM, top.digest);
+    return list;
+  }
+  for (const item of top.body.manifests) {
+    const entry = asRecord(item);
+    const digest = asString(entry?.digest);
+    if (entry === null || digest === null) {
+      throw new EvidenceError("malformed image index");
+    }
+    const annotations = asRecord(entry.annotations);
+    if (annotations?.["vnd.docker.reference.type"] === "attestation-manifest") {
+      const subject = asString(annotations["vnd.docker.reference.digest"]);
+      if (subject !== null) {
+        list.attestations.set(subject, digest);
+      }
+      continue;
+    }
+    const key = platformKey(entry.platform);
+    if (list.platforms.has(key)) {
+      list.duplicates.push(key);
+    }
+    list.platforms.set(key, digest);
+  }
+  return list;
+}
+function layerDescriptors(manifest) {
+  if (!Array.isArray(manifest.layers)) {
+    throw new EvidenceError("manifest lists no layers");
+  }
+  return manifest.layers.map((item) => {
+    const layer = asRecord(item);
+    const digest = asString(layer?.digest);
+    if (digest === null) {
+      throw new EvidenceError("malformed layer descriptor");
+    }
+    return { digest, mediaType: asString(layer?.mediaType) ?? "" };
+  });
+}
+async function fetchPlatformImage(registry, repository, digest, top) {
+  const manifest = digest === top.digest ? top.body : (await registry.getManifest(repository, digest)).body;
+  const configDigest = asString(asRecord(manifest.config)?.digest);
+  if (configDigest === null) {
+    throw new EvidenceError("manifest names no image config");
+  }
+  const config = asRecord(await registry.getJson(repository, configDigest));
+  if (config === null) {
+    throw new EvidenceError("image config is not an object");
+  }
+  return { manifest, config, layers: layerDescriptors(manifest) };
+}
+function comparableConfig(config) {
+  const runtime = { ...asRecord(config.config) };
+  const labels = { ...asRecord(runtime.Labels) };
+  delete labels[CREATED];
+  runtime.Labels = labels;
+  return {
+    "os": config.os ?? null,
+    "architecture": config.architecture ?? null,
+    "variant": config.variant ?? null,
+    "os.version": config["os.version"] ?? null,
+    "os.features": config["os.features"] ?? null,
+    "config": runtime
+  };
+}
+function differingConfigKeys(oldConfig, newConfig) {
+  const flatten = (config) => {
+    const { config: runtime, ...platform } = comparableConfig(config);
+    return { ...platform, ...asRecord(runtime) };
+  };
+  const before = flatten(oldConfig);
+  const after = flatten(newConfig);
+  return [.../* @__PURE__ */ new Set([...Object.keys(before), ...Object.keys(after)])].filter((key) => stableStringify(before[key]) !== stableStringify(after[key])).sort(compareStrings);
+}
+function imageAnnotation(image, key) {
+  return asString(asRecord(image.manifest.annotations)?.[key]) ?? asString(asRecord(asRecord(image.config.config)?.Labels)?.[key]);
+}
+function declaredBase(image) {
+  const name = imageAnnotation(image, "org.opencontainers.image.base.name");
+  const digest = imageAnnotation(image, "org.opencontainers.image.base.digest");
+  if (name === null || digest === null) {
+    return "declares no base image name and digest";
+  }
+  const reference = parseImageReference(name);
+  if (reference === null || !DIGEST2.test(digest)) {
+    return "declares a base image that cannot be read";
+  }
+  return { name, repository: normalizeImageName(reference.name), tag: reference.tag, digest };
+}
+async function fetchBaseLayers(registry, base, platform) {
+  let manifest = await registry.getManifest(base.repository, base.digest);
+  if (Array.isArray(manifest.body.manifests)) {
+    const digest = listPlatforms(manifest).platforms.get(platform);
+    if (digest === void 0) {
+      return null;
+    }
+    manifest = await registry.getManifest(base.repository, digest);
+  }
+  return layerDescriptors(manifest.body).map((layer) => layer.digest);
+}
+function startsWith(layers, prefix) {
+  return prefix.length <= layers.length && prefix.every((digest, index) => layers[index].digest === digest);
+}
+function extractionPath(path6) {
+  const segments = path6.replace(/^\.?\//, "").replace(/\/$/, "").split("/");
+  return segments.some((segment) => segment === "" || segment === "." || segment === "..") ? null : segments.join("/");
+}
+function isBookkeepingPath(path6) {
+  const normalized = extractionPath(path6);
+  return normalized !== null && (BOOKKEEPING_FILES.has(normalized) || BOOKKEEPING_TREES.some((tree) => normalized.startsWith(tree) && normalized.length > tree.length));
+}
+function isInertEntry(entry) {
+  return entry.type === "directory" || entry.type === "file" && (entry.mode & 3657) === 0 && Object.keys(entry.xattrs).length === 0;
+}
+function entrySignature(entry) {
+  return stableStringify([entry.type, entry.mode, entry.uid, entry.gid, entry.linkTarget, entry.device, entry.size, entry.sha256, entry.xattrs]);
+}
+function groupByPath(entries) {
+  const groups = /* @__PURE__ */ new Map();
+  for (const entry of entries) {
+    const group = groups.get(entry.path);
+    if (group) {
+      group.push(entry);
+    } else {
+      groups.set(entry.path, [entry]);
+    }
+  }
+  return groups;
+}
+function compareLayerEntries(oldEntries, newEntries) {
+  const before = groupByPath(oldEntries);
+  const after = groupByPath(newEntries);
+  const comparison = { identical: 0, bookkeeping: [], violations: [] };
+  for (const path6 of [.../* @__PURE__ */ new Set([...before.keys(), ...after.keys()])].sort(compareStrings)) {
+    const oldGroup = before.get(path6) ?? [];
+    const newGroup = after.get(path6) ?? [];
+    const same = oldGroup.length === newGroup.length && oldGroup.every((entry, index) => entrySignature(entry) === entrySignature(newGroup[index]));
+    if (same) {
+      comparison.identical += oldGroup.length;
+    } else if (isBookkeepingPath(path6) && [...oldGroup, ...newGroup].every((entry) => isInertEntry(entry))) {
+      comparison.bookkeeping.push(path6);
+    } else {
+      comparison.violations.push(path6);
+    }
+  }
+  return comparison;
+}
+function packageVersions(document) {
+  const packages = asRecord(asRecord(document)?.predicate)?.packages;
+  const versions = /* @__PURE__ */ new Map();
+  for (const item of Array.isArray(packages) ? packages : []) {
+    const name = asString(asRecord(item)?.name);
+    const version = asString(asRecord(item)?.versionInfo);
+    if (name !== null && version !== null) {
+      versions.set(name, (versions.get(name) ?? /* @__PURE__ */ new Set()).add(version));
+    }
+  }
+  return new Map([...versions].map(([name, set]) => [name, [...set].sort(compareStrings).join(", ")]));
+}
+function diffPackages(oldDocument, newDocument) {
+  const before = packageVersions(oldDocument);
+  const after = packageVersions(newDocument);
+  return [.../* @__PURE__ */ new Set([...before.keys(), ...after.keys()])].filter((name) => before.get(name) !== after.get(name)).sort(compareStrings).map((name) => ({ name, from: before.get(name) ?? "absent", to: after.get(name) ?? "absent" }));
+}
+async function fetchSbom(registry, repository, list, platform) {
+  const attestation = list.attestations.get(list.platforms.get(platform) ?? "");
+  if (attestation === void 0) {
+    return null;
+  }
+  const manifest = await registry.getManifest(repository, attestation);
+  const layers = Array.isArray(manifest.body.layers) ? manifest.body.layers : [];
+  const digest = layers.map((layer) => asRecord(layer)).find((layer) => asRecord(layer?.annotations)?.["in-toto.io/predicate-type"] === SBOM_PREDICATE)?.digest;
+  return typeof digest === "string" ? registry.getJson(repository, digest, MAX_SBOM_BYTES) : null;
+}
+async function compareContent({ registry, repository, oldLayers, newLayers, platform }) {
+  for (const [index, oldLayer] of oldLayers.entries()) {
+    const newLayer = newLayers[index];
+    if (oldLayer.digest === newLayer.digest) {
+      continue;
+    }
+    if (!GZIP_LAYER_TYPES.has(oldLayer.mediaType) || !GZIP_LAYER_TYPES.has(newLayer.mediaType)) {
+      return "unsupported layer format";
+    }
+    const comparison = compareLayerEntries(
+      await readGzipLayerEntries(registry.streamBlob(repository, oldLayer.digest)),
+      await readGzipLayerEntries(registry.streamBlob(repository, newLayer.digest))
+    );
+    platform.identicalEntries += comparison.identical;
+    platform.bookkeepingPaths.push(...comparison.bookkeeping);
+    platform.otherPaths.push(...comparison.violations);
+  }
+  platform.contentCompared = true;
+  return platform.otherPaths.length > 0 ? `${platform.otherPaths.length} path(s) differ outside package-manager bookkeeping` : null;
+}
+async function comparePlatform({ registry, repository, trusted, evidence, platform, oldImage, newImage }) {
+  const fail = (criterion, detail) => {
+    evidence.failures.push({ criterion, platform: platform.platform, detail });
+  };
+  if (stableStringify(comparableConfig(oldImage.config)) !== stableStringify(comparableConfig(newImage.config))) {
+    fail("same-config", `changed: ${differingConfigKeys(oldImage.config, newImage.config).join(", ")}`);
+  }
+  const oldBase = declaredBase(oldImage);
+  const newBase = declaredBase(newImage);
+  if (typeof oldBase === "string" || typeof newBase === "string") {
+    fail("base-declared", typeof newBase === "string" ? `new image ${newBase}` : `old image ${oldBase}`);
+    return;
+  }
+  platform.baseName = newBase.name;
+  platform.oldBaseDigest = oldBase.digest;
+  platform.newBaseDigest = newBase.digest;
+  if (oldBase.repository !== newBase.repository || oldBase.tag !== newBase.tag) {
+    fail("base-declared", `base image changed from ${oldBase.name} to ${newBase.name}`);
+    return;
+  }
+  if (!isTrustedImage(newBase.repository, trusted)) {
+    fail("base-declared", `base image ${newBase.repository} is not in trusted-images`);
+    return;
+  }
+  const oldBaseLayers = await fetchBaseLayers(registry, oldBase, platform.platform);
+  const newBaseLayers = await fetchBaseLayers(registry, newBase, platform.platform);
+  if (oldBaseLayers === null || !startsWith(oldImage.layers, oldBaseLayers)) {
+    fail("base-genuine", "old image does not start with the layers of its declared base");
+    return;
+  }
+  if (newBaseLayers === null || !startsWith(newImage.layers, newBaseLayers)) {
+    fail("base-genuine", "new image does not start with the layers of its declared base");
+    return;
+  }
+  const oldLayers = oldImage.layers.slice(oldBaseLayers.length);
+  const newLayers = newImage.layers.slice(newBaseLayers.length);
+  platform.layersAboveBase = newLayers.length;
+  if (oldLayers.length !== newLayers.length) {
+    fail("same-content", `layers above the base changed from ${oldLayers.length} to ${newLayers.length}`);
+    return;
+  }
+  if (evidence.failures.length > 0) {
+    return;
+  }
+  const failure = await compareContent({ registry, repository, oldLayers, newLayers, platform });
+  if (failure !== null) {
+    fail("same-content", failure);
+  }
+}
+function newPlatformEvidence(platform, oldImage, newImage) {
+  return {
+    platform,
+    oldCreated: imageAnnotation(oldImage, CREATED) ?? asString(oldImage.config.created),
+    newCreated: imageAnnotation(newImage, CREATED) ?? asString(newImage.config.created),
+    oldRevision: imageAnnotation(oldImage, "org.opencontainers.image.revision"),
+    newRevision: imageAnnotation(newImage, "org.opencontainers.image.revision"),
+    baseName: null,
+    oldBaseDigest: null,
+    newBaseDigest: null,
+    contentCompared: false,
+    layersAboveBase: 0,
+    identicalEntries: 0,
+    bookkeepingPaths: [],
+    otherPaths: []
+  };
+}
+function primaryPlatform(evidence) {
+  return evidence.platforms.find((platform) => platform.platform === PREFERRED_PLATFORM) ?? evidence.platforms[0];
+}
+async function addInformation({ registry, repository, evidence, oldList, newList }) {
+  const primary = primaryPlatform(evidence);
+  if (primary === void 0) {
+    return;
+  }
+  try {
+    const base = primary.baseName === null ? null : parseImageReference(primary.baseName);
+    if (base?.tag && primary.newBaseDigest !== null) {
+      const baseRepository = normalizeImageName(base.name);
+      const current = await registry.resolveTag(baseRepository, base.tag);
+      const served = current === primary.newBaseDigest || [...listPlatforms(await registry.getManifest(baseRepository, current)).platforms.values()].includes(primary.newBaseDigest);
+      evidence.baseCurrent = served;
+    }
+  } catch {
+    evidence.baseCurrent = null;
+  }
+  try {
+    const oldSbom = await fetchSbom(registry, repository, oldList, primary.platform);
+    const newSbom = await fetchSbom(registry, repository, newList, primary.platform);
+    if (oldSbom !== null && newSbom !== null) {
+      evidence.packageChanges = diffPackages(oldSbom, newSbom);
+      evidence.packagePlatform = primary.platform;
+    }
+  } catch {
+    evidence.packageChanges = null;
+  }
+}
+async function gatherEvidence({ change, trusted, registry, evidence }) {
+  const { from, to } = change;
+  if (from.digest === null || to.digest === null) {
+    throw new EvidenceError("the reference is not pinned to a digest on both sides");
+  }
+  const repository = normalizeImageName(to.name);
+  if (to.tag === null) {
+    evidence.failures.push({ criterion: "tag-current", platform: null, detail: "the reference has no tag to resolve" });
+  } else {
+    const current = await registry.resolveTag(repository, to.tag);
+    if (current !== to.digest) {
+      evidence.failures.push({ criterion: "tag-current", platform: null, detail: `the tag now resolves to ${shortDigest(current)}` });
+    }
+  }
+  const oldTop = await registry.getManifest(repository, from.digest);
+  const newTop = await registry.getManifest(repository, to.digest);
+  const oldList = listPlatforms(oldTop);
+  const newList = listPlatforms(newTop);
+  const oldKeys = [...oldList.platforms.keys()].sort(compareStrings);
+  const newKeys = [...newList.platforms.keys()].sort(compareStrings);
+  if (oldList.single !== newList.single) {
+    evidence.failures.push({ criterion: "same-platforms", platform: null, detail: "one side is a single image and the other an image index" });
+  } else if (oldList.duplicates.length > 0 || newList.duplicates.length > 0) {
+    evidence.failures.push({ criterion: "same-platforms", platform: null, detail: "a platform is listed more than once" });
+  } else if (oldKeys.join(",") !== newKeys.join(",")) {
+    evidence.failures.push({ criterion: "same-platforms", platform: null, detail: `platforms changed from ${oldKeys.join(", ")} to ${newKeys.join(", ")}` });
+  }
+  for (const key of newKeys.filter((key2) => oldList.platforms.has(key2))) {
+    const oldImage = await fetchPlatformImage(registry, repository, oldList.platforms.get(key) ?? "", oldTop);
+    const newImage = await fetchPlatformImage(registry, repository, newList.platforms.get(key) ?? "", newTop);
+    const platform = newPlatformEvidence(key, oldImage, newImage);
+    evidence.platforms.push(platform);
+    await comparePlatform({ registry, repository, trusted, evidence, platform, oldImage, newImage });
+  }
+  await addInformation({ registry, repository, evidence, oldList, newList });
+}
+async function collectRebuildEvidence({ change, trusted, registry }) {
+  const evidence = {
+    image: formatImageReference({ ...change.to, digest: null }),
+    fromDigest: change.from.digest,
+    toDigest: change.to.digest,
+    verified: false,
+    unavailable: null,
+    failures: [],
+    platforms: [],
+    baseCurrent: null,
+    packageChanges: null,
+    packagePlatform: null
+  };
+  try {
+    await gatherEvidence({ change, trusted, registry, evidence });
+  } catch (error) {
+    evidence.unavailable = error instanceof Error ? error.message : String(error);
+  }
+  evidence.verified = evidence.unavailable === null && evidence.failures.length === 0 && evidence.platforms.length > 0 && evidence.platforms.every((platform) => platform.contentCompared);
+  return evidence;
+}
+function inlineCode(value, maxLength = 120) {
+  const text = String(value ?? "").replaceAll(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").replaceAll("`", "'").replaceAll(/[|@<>]/g, " ").replaceAll(/\s+/g, " ").trim();
+  const shown = text.length > maxLength ? `${text.slice(0, maxLength)}\u2026` : text;
+  return `\`${shown === "" ? "(empty)" : shown}\``;
+}
+function listed(values, limit) {
+  const shown = values.slice(0, limit).map((value) => inlineCode(value)).join(", ");
+  return values.length > limit ? `${shown} and ${values.length - limit} more` : shown;
+}
+function changed(before, after, format = (value) => inlineCode(value ?? "none")) {
+  return before === after ? `${format(after)} (unchanged)` : `${format(before)} \u2192 ${format(after)}`;
+}
+function groupFailures(failures) {
+  const groups = /* @__PURE__ */ new Map();
+  for (const { criterion, detail, platform } of failures) {
+    const key = `${criterion}
+${detail}`;
+    const group = groups.get(key) ?? { criterion, detail, platforms: [] };
+    if (platform !== null) {
+      group.platforms.push(platform);
+    }
+    groups.set(key, group);
+  }
+  return [...groups.values()];
+}
+function verdict(evidence) {
+  if (evidence.unavailable !== null) {
+    return "evidence unavailable";
+  }
+  return evidence.verified ? "verified rebuild" : "not verified";
+}
+function renderOne(evidence) {
+  const digest = (value) => inlineCode(shortDigest(value));
+  const lines = [
+    `**${inlineCode(evidence.image)}** ${digest(evidence.fromDigest)} \u2192 ${digest(evidence.toDigest)}: ${verdict(evidence)}`,
+    ""
+  ];
+  if (evidence.unavailable !== null) {
+    lines.push(`- No comparison was made: ${inlineCode(evidence.unavailable, 200)}`);
+  }
+  for (const failure of groupFailures(evidence.failures)) {
+    const where = failure.platforms.length === 0 ? "" : ` on ${listed(failure.platforms, 12)}`;
+    lines.push(`- Failed ${inlineCode(failure.criterion)}${where}: ${inlineCode(failure.detail, 200)}`);
+  }
+  const primary = primaryPlatform(evidence);
+  if (primary === void 0) {
+    return lines;
+  }
+  const compared = evidence.platforms.filter((platform) => platform.contentCompared);
+  const bookkeeping = [...new Set(evidence.platforms.flatMap((platform) => platform.bookkeepingPaths))].sort(compareStrings);
+  const others = [...new Set(evidence.platforms.flatMap((platform) => platform.otherPaths))].sort(compareStrings);
+  lines.push(
+    `- Built (${inlineCode(primary.platform)}): ${changed(primary.oldCreated, primary.newCreated)}`,
+    `- Source revision, as the image states it: ${changed(primary.oldRevision, primary.newRevision)}`
+  );
+  if (primary.baseName !== null) {
+    const current = evidence.baseCurrent === null ? "" : `; the base tag ${evidence.baseCurrent ? "serves" : "no longer serves"} the new digest`;
+    lines.push(`- Base ${inlineCode(primary.baseName)}: ${changed(primary.oldBaseDigest, primary.newBaseDigest, digest)}${current}`);
+  }
+  if (compared.length > 0) {
+    lines.push(
+      `- Files above the base, compared on ${listed(compared.map((platform) => platform.platform), 12)}: ${compared.reduce((sum, platform) => sum + platform.identicalEntries, 0)} identical entries in rebuilt layers`,
+      `- Package-manager bookkeeping that differs: ${bookkeeping.length === 0 ? "none" : listed(bookkeeping, MAX_LISTED_PATHS)}`
+    );
+  } else {
+    lines.push("- Files above the base were not compared.");
+  }
+  if (others.length > 0) {
+    lines.push(`- Other paths that differ: ${listed(others, MAX_LISTED_PATHS)}`);
+  }
+  if (evidence.packageChanges !== null) {
+    const shown = evidence.packageChanges.slice(0, MAX_LISTED_PACKAGES);
+    const more = evidence.packageChanges.length - shown.length;
+    lines.push(
+      `- Package changes on ${inlineCode(evidence.packagePlatform)}, from the SBOM the image carries (unsigned, the publisher's own claim):${shown.length === 0 ? " none" : ""}`,
+      ...shown.map((change) => `  - ${inlineCode(change.name)}: ${inlineCode(change.from)} \u2192 ${inlineCode(change.to)}`),
+      ...more > 0 ? [`  - and ${more} more`] : []
+    );
+  }
+  return lines;
+}
+function plainText(value, maxLength = 200) {
+  return inlineCode(value, maxLength).slice(1, -1);
+}
+function summarizeEvidence(evidence) {
+  return evidence.flatMap((item) => [
+    `- ${plainText(item.image)}: ${verdict(item)}`,
+    ...item.unavailable === null ? [] : [`  no comparison was made: ${plainText(item.unavailable)}`],
+    ...groupFailures(item.failures).map((failure) => `  failed ${failure.criterion}${failure.platforms.length === 0 ? "" : ` on ${failure.platforms.map((platform) => plainText(platform)).join(", ")}`}: ${plainText(failure.detail)}`)
+  ]);
+}
+function renderEvidence(evidence, notes = []) {
+  if (evidence.length === 0 && notes.length === 0) {
+    return [];
+  }
+  const lines = [
+    "### Digest-only updates",
+    "",
+    "New content under an unchanged tag, compared with the content it replaces. Nothing here is signed: the comparison shows whether the new image is the old one rebuilt on a newer base image, not that the base image itself is sound.",
+    "",
+    ...evidence.flatMap((item) => [...renderOne(item), ""]),
+    ...notes.map((note) => `- ${note}`)
+  ];
+  const text = lines.join("\n").trimEnd();
+  return text.length > MAX_DETAILS_LENGTH ? [...text.slice(0, MAX_DETAILS_LENGTH).split("\n").slice(0, -1), "", "_Truncated._"] : text.split("\n");
+}
+function parseDigestOnlyMode(raw) {
+  const value = (raw ?? "").trim();
+  if (value === "") {
+    return "manual";
+  }
+  if (value === "manual" || value === "evidence" || value === "verified-rebuild") {
+    return value;
+  }
+  throw new Error(`digest-only-updates must be manual, evidence or verified-rebuild, got "${value}"`);
+}
+function digestOnlyChangeKey(change) {
+  return `${normalizeImageName(change.to.name)}:${change.to.tag ?? ""}@${change.from.digest ?? ""}->${change.to.digest ?? ""}`;
+}
+async function evaluateDigestOnlyUpdates({ imageResult, mode, trustedImages, registry }) {
+  const outcome = { status: imageResult.status, verifiedRebuild: false, evidence: [], details: [] };
+  if (mode === "manual" || imageResult.status !== "digest-only-update") {
+    return outcome;
+  }
+  const trusted = parseTrustedImages(trustedImages);
+  const byKey = /* @__PURE__ */ new Map();
+  const notes = [];
+  for (const change of imageResult.digestOnlyChanges) {
+    const key = digestOnlyChangeKey(change);
+    if (byKey.has(key)) {
+      continue;
+    }
+    if (!isTrustedImage(change.to.name, trusted)) {
+      const note = `${inlineCode(formatImageReference({ ...change.to, digest: null }))} is not in \`trusted-images\`; its registry was not contacted.`;
+      if (!notes.includes(note)) {
+        notes.push(note);
+      }
+      continue;
+    }
+    byKey.set(key, await collectRebuildEvidence({ change, trusted, registry }));
+  }
+  if (mode === "evidence") {
+    notes.push("`digest-only-updates` is `evidence`: the comparison is for a reviewer, and no digest-only update is approved on it.");
+  }
+  outcome.evidence = [...byKey.values()];
+  outcome.details = renderEvidence(outcome.evidence, notes);
+  if (mode === "verified-rebuild") {
+    const status = resolveImageStatus(imageResult, (change) => byKey.get(digestOnlyChangeKey(change))?.verified === true);
+    outcome.verifiedRebuild = status === "clear";
+    outcome.status = outcome.verifiedRebuild ? VERIFIED_REBUILD_STATUS : status;
+  }
+  return outcome;
+}
+
+// src/lib/image-registry.ts
+import { createHash as createHash2 } from "node:crypto";
+var RegistryError = class extends Error {
+};
+var REGISTRIES = {
+  "docker.io": {
+    api: "registry-1.docker.io",
+    tokenUrl: "https://auth.docker.io/token",
+    service: "registry.docker.io",
+    redirectSuffixes: [".docker.com"]
+  }
+};
+var DEFAULT_REGISTRY_LIMITS = {
+  requestTimeoutMs: 3e4,
+  maxDocumentBytes: 4 * 1024 * 1024,
+  maxLayerBytes: 1024 * 1024 * 1024,
+  maxTotalBytes: 2 * 1024 * 1024 * 1024,
+  deadlineMs: 5 * 6e4,
+  maxRequests: 400
+};
+var MANIFEST_TYPES = [
+  "application/vnd.oci.image.index.v1+json",
+  "application/vnd.docker.distribution.manifest.list.v2+json",
+  "application/vnd.oci.image.manifest.v1+json",
+  "application/vnd.docker.distribution.manifest.v2+json"
+].join(", ");
+var REDIRECT_STATUSES = /* @__PURE__ */ new Set([301, 302, 303, 307, 308]);
+var MAX_REDIRECTS = 3;
+var DIGEST3 = /^sha256:[0-9a-f]{64}$/;
+var TAG2 = /^\w[\w.-]{0,127}$/;
+var REPOSITORY_PATH = /^[a-z0-9]+(?:[._-]+[a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-]+[a-z0-9]+)*)*$/;
+function describeFailure(error) {
+  if (error instanceof Error) {
+    return error.name === "TimeoutError" || error.name === "AbortError" ? "timed out" : error.message;
+  }
+  return String(error);
+}
+var RegistryReader = class {
+  limits;
+  deadline;
+  tokens = /* @__PURE__ */ new Map();
+  totalBytes = 0;
+  requests = 0;
+  constructor(limits = {}) {
+    this.limits = { ...DEFAULT_REGISTRY_LIMITS, ...limits };
+    this.deadline = AbortSignal.timeout(this.limits.deadlineMs);
+  }
+  locate(repository) {
+    const [domain, ...rest] = repository.split("/");
+    const path6 = rest.join("/");
+    if (!Object.hasOwn(REGISTRIES, domain)) {
+      throw new RegistryError(`registry not supported: ${domain}`);
+    }
+    if (!REPOSITORY_PATH.test(path6)) {
+      throw new RegistryError(`invalid repository name: ${repository}`);
+    }
+    return { host: REGISTRIES[domain], path: path6 };
+  }
+  documentSignal() {
+    return AbortSignal.any([this.deadline, AbortSignal.timeout(this.limits.requestTimeoutMs)]);
+  }
+  async send(url, init) {
+    this.requests += 1;
+    if (this.requests > this.limits.maxRequests) {
+      throw new RegistryError("request limit reached");
+    }
+    try {
+      return await fetch(url, init);
+    } catch (error) {
+      throw new RegistryError(`request to ${url.hostname} failed: ${describeFailure(error)}`);
+    }
+  }
+  async token(host, path6) {
+    const cached = this.tokens.get(path6);
+    if (cached !== void 0) {
+      return cached;
+    }
+    const url = new URL(host.tokenUrl);
+    url.searchParams.set("service", host.service);
+    url.searchParams.set("scope", `repository:${path6}:pull`);
+    const response = await this.send(url, { redirect: "error", signal: this.documentSignal() });
+    if (!response.ok) {
+      throw new RegistryError(`token request failed with status ${response.status}`);
+    }
+    const body = JSON.parse((await this.readBody(response, this.limits.maxDocumentBytes)).toString("utf8"));
+    const token2 = body.token ?? body.access_token;
+    if (typeof token2 !== "string" || token2 === "") {
+      throw new RegistryError("token response carried no token");
+    }
+    this.tokens.set(path6, token2);
+    return token2;
+  }
+  // Follows redirects by hand: each hop is checked against the registry's own
+  // hosts, and the bearer token never leaves the API host.
+  async request(repository, resource, init) {
+    const { host, path: path6 } = this.locate(repository);
+    let url = new URL(`https://${host.api}/v2/${path6}/${resource}`);
+    let refreshed = false;
+    for (let hop = 0; ; hop += 1) {
+      const headers = {};
+      if (init.accept) {
+        headers.accept = init.accept;
+      }
+      if (url.hostname === host.api) {
+        headers.authorization = `Bearer ${await this.token(host, path6)}`;
+      }
+      const response = await this.send(url, { method: init.method ?? "GET", headers, redirect: "manual", signal: init.signal });
+      if (response.status === 401 && url.hostname === host.api && !refreshed) {
+        await response.body?.cancel();
+        this.tokens.delete(path6);
+        refreshed = true;
+        hop -= 1;
+        continue;
+      }
+      if (!REDIRECT_STATUSES.has(response.status)) {
+        if (!response.ok) {
+          await response.body?.cancel();
+          throw new RegistryError(response.status === 429 ? `rate limited by the registry while reading ${repository}; a later re-run can succeed` : `${resource.split("/")[0]} request for ${repository} failed with status ${response.status}`);
+        }
+        return response;
+      }
+      await response.body?.cancel();
+      const location = response.headers.get("location");
+      if (hop >= MAX_REDIRECTS || !location) {
+        throw new RegistryError(`too many redirects for ${repository}`);
+      }
+      const next = new URL(location, url);
+      const allowedHost = next.hostname === host.api || host.redirectSuffixes.some((suffix) => next.hostname.endsWith(suffix));
+      if (next.protocol !== "https:" || next.port !== "" || next.username !== "" || next.password !== "" || !allowedHost) {
+        throw new RegistryError(`redirect outside the registry refused: ${next.protocol}//${next.host}`);
+      }
+      url = next;
+    }
+  }
+  count(bytes, limit, seen) {
+    this.totalBytes += bytes;
+    if (seen > limit) {
+      throw new RegistryError("response exceeds the size limit");
+    }
+    if (this.totalBytes > this.limits.maxTotalBytes) {
+      throw new RegistryError("download budget exhausted");
+    }
+  }
+  async *chunks(response, limit) {
+    if (!response.body) {
+      return;
+    }
+    let seen = 0;
+    try {
+      for await (const chunk of response.body) {
+        seen += chunk.length;
+        this.count(chunk.length, limit, seen);
+        yield chunk;
+      }
+    } catch (error) {
+      throw error instanceof RegistryError ? error : new RegistryError(`download failed: ${describeFailure(error)}`);
+    }
+  }
+  async readBody(response, limit) {
+    const pieces = [];
+    for await (const chunk of this.chunks(response, limit)) {
+      pieces.push(chunk);
+    }
+    return Buffer.concat(pieces);
+  }
+  async readVerified(response, digest, limit) {
+    const body = await this.readBody(response, limit);
+    if (`sha256:${createHash2("sha256").update(body).digest("hex")}` !== digest) {
+      throw new RegistryError(`content does not match ${digest}`);
+    }
+    return body;
+  }
+  async resolveTag(repository, tag) {
+    if (!TAG2.test(tag)) {
+      throw new RegistryError(`invalid tag: ${tag}`);
+    }
+    const response = await this.request(repository, `manifests/${tag}`, { method: "HEAD", accept: MANIFEST_TYPES, signal: this.documentSignal() });
+    const digest = response.headers.get("docker-content-digest") ?? "";
+    if (!DIGEST3.test(digest)) {
+      throw new RegistryError(`registry reported no digest for ${repository}:${tag}`);
+    }
+    return digest;
+  }
+  async getManifest(repository, digest) {
+    const body = await this.getDocument(repository, "manifests", digest, MANIFEST_TYPES, this.limits.maxDocumentBytes);
+    const mediaType = typeof body.value.mediaType === "string" ? body.value.mediaType : body.contentType;
+    return { digest, mediaType, body: body.value };
+  }
+  async getJson(repository, digest, maxBytes = this.limits.maxDocumentBytes) {
+    return (await this.getDocument(repository, "blobs", digest, void 0, maxBytes)).value;
+  }
+  async getDocument(repository, kind, digest, accept, maxBytes) {
+    if (!DIGEST3.test(digest)) {
+      throw new RegistryError(`invalid digest: ${digest}`);
+    }
+    const response = await this.request(repository, `${kind}/${digest}`, { accept, signal: this.documentSignal() });
+    const text = (await this.readVerified(response, digest, maxBytes)).toString("utf8");
+    let value;
+    try {
+      value = JSON.parse(text);
+    } catch {
+      throw new RegistryError(`${digest} is not JSON`);
+    }
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      throw new RegistryError(`${digest} is not a JSON object`);
+    }
+    return {
+      value,
+      contentType: (response.headers.get("content-type") ?? "").split(";")[0].trim()
+    };
+  }
+  async *streamBlob(repository, digest) {
+    if (!DIGEST3.test(digest)) {
+      throw new RegistryError(`invalid digest: ${digest}`);
+    }
+    const response = await this.request(repository, `blobs/${digest}`, { signal: this.deadline });
+    const hash = createHash2("sha256");
+    for await (const chunk of this.chunks(response, this.limits.maxLayerBytes)) {
+      hash.update(chunk);
+      yield chunk;
+    }
+    if (`sha256:${hash.digest("hex")}` !== digest) {
+      throw new RegistryError(`content does not match ${digest}`);
+    }
   }
 };
 
@@ -6121,6 +7185,8 @@ if (pullRequest.user?.login !== "dependabot[bot]") {
 var token = process.env.GITHUB_TOKEN;
 var quarantineDays = Number.parseInt(process.env.QUARANTINE_DAYS ?? "3", 10);
 var fallbackCooldownDays = parseFallbackCooldownDays(process.env.FALLBACK_COOLDOWN_DAYS);
+var digestOnlyMode = parseDigestOnlyMode(process.env.DIGEST_ONLY_UPDATES);
+var digestOnlyExtraDays = parseDigestOnlyExtraDays(process.env.DIGEST_ONLY_EXTRA_DAYS);
 var allowedEcosystems = new Set(parseCsvList(process.env.ALLOWED_ECOSYSTEMS));
 var packageEcosystem = process.env.METADATA_PACKAGE_ECOSYSTEM ?? "";
 var updateType = process.env.METADATA_UPDATE_TYPE ?? "";
@@ -6134,6 +7200,8 @@ var candidate = true;
 var reason = "eligible";
 var pipFileClassification = null;
 var changedFiles = [];
+var verifiedRebuild = false;
+var approvalDetails = [];
 if (!allowedEcosystems.has(packageEcosystem)) {
   candidate = false;
   reason = `unsupported-ecosystem:${packageEcosystem || "unknown"}`;
@@ -6195,61 +7263,81 @@ if (candidate && packageEcosystem === "github_actions") {
 }
 if (candidate && (packageEcosystem === "docker" || packageEcosystem === "docker_compose")) {
   console.log("  Checking changed image references...");
+  const trustedImages = parseCsvList(process.env.TRUSTED_IMAGES);
   const imageResult = checkChangedImageReferences({
     baseSha: pullRequest.base.sha,
     changedFiles,
-    trustedImages: parseCsvList(process.env.TRUSTED_IMAGES)
+    trustedImages
   });
-  setDependencyFileStatus(imageResult.status);
+  let imageStatus = imageResult.status;
+  dependencyKey = buildDependencyKey(process.env.METADATA_UPDATED_DEPENDENCIES_JSON, imageDigestKeys(imageResult.changes));
   for (const change of imageResult.changes) {
     console.log(`  ${change.file}:${change.line}: ${formatImageReference(change.from)} -> ${formatImageReference(change.to)}`);
   }
-  if (imageResult.status === "error") {
+  if (imageStatus === "digest-only-update" && digestOnlyMode !== "manual") {
+    console.log("  Comparing digest-only updates with the content they replace...");
+    const outcome = await evaluateDigestOnlyUpdates({
+      imageResult,
+      mode: digestOnlyMode,
+      trustedImages,
+      registry: new RegistryReader()
+    });
+    imageStatus = outcome.status;
+    verifiedRebuild = outcome.verifiedRebuild;
+    approvalDetails = outcome.details;
+    for (const line of summarizeEvidence(outcome.evidence)) {
+      console.log(`    ${line}`);
+    }
+  }
+  setDependencyFileStatus(imageStatus);
+  if (imageStatus === "error") {
     candidate = false;
     reason = "dependency-file-check-failed";
     console.log("  Image reference check failed:");
     for (const error of imageResult.errors) {
       console.log(`    - ${error}`);
     }
-  } else if (imageResult.status === "invalid-trusted-images") {
+  } else if (imageStatus === "invalid-trusted-images") {
     candidate = false;
     reason = "invalid-trusted-images";
     console.log("  Invalid trusted-images entries:");
     for (const entry of imageResult.invalidTrustedImages) {
       console.log(`    - ${entry}`);
     }
-  } else if (imageResult.status === "unexpected-image-change") {
+  } else if (imageStatus === "unexpected-image-change") {
     candidate = false;
     reason = "unexpected-image-change";
     console.log("  Changes other than an image tag or digest:");
     for (const violation of imageResult.violations) {
       console.log(`    - ${violation}`);
     }
-  } else if (imageResult.status === "unpinned-image") {
+  } else if (imageStatus === "unpinned-image") {
     candidate = false;
     reason = "unpinned-image";
     console.log("  Image references not pinned to a digest:");
     for (const image of imageResult.unpinnedImages) {
       console.log(`    - ${image}`);
     }
-  } else if (imageResult.status === "digest-only-update") {
+  } else if (imageStatus === "digest-only-update") {
     candidate = false;
     reason = "digest-only-update";
     console.log("  Image tags re-pushed with new content (digest changed, tag unchanged):");
     for (const image of imageResult.digestOnlyUpdates) {
       console.log(`    - ${image}`);
     }
-  } else if (imageResult.status === "no-image-changes") {
+  } else if (imageStatus === "no-image-changes") {
     candidate = false;
     reason = "no-image-changes";
     console.log("  No image references changed; manual review required.");
-  } else if (imageResult.status === "untrusted-image") {
+  } else if (imageStatus === "untrusted-image") {
     candidate = false;
     reason = "untrusted-image";
     console.log("  Images not listed in trusted-images:");
     for (const image of imageResult.untrustedImages) {
       console.log(`    - ${image}`);
     }
+  } else if (verifiedRebuild) {
+    console.log("  Digest-only updates verified as rebuilds; all changed image references are pinned and trusted.");
   } else {
     console.log("  All changed image references are pinned and trusted.");
   }
@@ -6377,14 +7465,17 @@ var checkedAt = resolveApprovalCheckedAt({
   existingPayload: existingApprovalComment?.payload,
   existingComment: existingApprovalComment?.comment,
   sha: pullRequest.head.sha,
-  dependencyKey
+  dependencyKey,
+  verifiedRebuild
 });
 var cooldownNoticed = hasUnappliedCooldownNotice(pullRequest.body);
+var rebuildDays = verifiedRebuild ? digestOnlyExtraDays : 0;
 var cooldownDays = resolveApprovalCooldownDays({
   existingPayload: existingApprovalComment?.payload,
   sha: pullRequest.head.sha,
   dependencyKey,
-  detectedCooldownDays: cooldownNoticed ? fallbackCooldownDays : 0
+  verifiedRebuild,
+  detectedCooldownDays: (cooldownNoticed ? fallbackCooldownDays : 0) + rebuildDays
 });
 var requiredAgeDays = requiredApprovalAgeDays({ quarantineDays, cooldownDays });
 var ageDays = calculateAgeDays(checkedAt);
@@ -6397,8 +7488,11 @@ outputs["automerge-enabled"] = pullRequest.auto_merge ? "true" : "false";
 if (cooldownNoticed) {
   console.log("  Dependabot could not apply its cooldown: the registry gave no publication date.");
 }
+if (rebuildDays > 0) {
+  console.log(`  Digest-only update: ${rebuildDays} day(s) added before the quarantine.`);
+}
 if (cooldownDays > 0) {
-  console.log(`  Waiting ${cooldownDays} day(s) for the missing cooldown before the ${quarantineDays}-day quarantine.`);
+  console.log(`  Waiting ${cooldownDays} day(s) before the ${quarantineDays}-day quarantine.`);
 }
 console.log(`  Approval age: ${ageDays} day(s)`);
 var approvalCommentBody = buildApprovalComment({
@@ -6411,7 +7505,9 @@ var approvalCommentBody = buildApprovalComment({
   lockfileStatus: outputs["lockfile-status"],
   dependencyKey,
   checkedAt,
-  cooldownDays
+  cooldownDays,
+  rebuildDays,
+  details: approvalDetails
 });
 if (existingApprovalComment) {
   await github.updateIssueComment(existingApprovalComment.comment.id, approvalCommentBody);
