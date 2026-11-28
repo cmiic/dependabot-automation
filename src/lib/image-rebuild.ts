@@ -358,6 +358,13 @@ function isInertEntry (entry: TarEntry): boolean {
     || (entry.type === 'file' && (entry.mode & 0o7111) === 0 && Object.keys(entry.xattrs).length === 0)
 }
 
+// A hard link is the same file as its target. One that reaches into the
+// bookkeeping from outside it would change whenever a file there does.
+function linksIntoBookkeeping (path: string, entries: TarEntry[]): boolean {
+  return !isBookkeepingPath(path) && entries.some(entry => entry.type === 'hardlink'
+    && (extractionPath(entry.linkTarget) === null || isBookkeepingPath(entry.linkTarget)))
+}
+
 function entrySignature (entry: TarEntry): string {
   return stableStringify([entry.type, entry.mode, entry.uid, entry.gid, entry.linkTarget, entry.device, entry.size, entry.sha256, entry.xattrs])
 }
@@ -389,7 +396,9 @@ export function compareLayerEntries (oldEntries: TarEntry[], newEntries: TarEntr
     const same = oldGroup.length === newGroup.length
       && oldGroup.every((entry, index) => entrySignature(entry) === entrySignature(newGroup[index]))
 
-    if (same) {
+    if (linksIntoBookkeeping(path, [...oldGroup, ...newGroup])) {
+      comparison.violations.push(path)
+    } else if (same) {
       comparison.identical += oldGroup.length
     } else if (isBookkeepingPath(path) && [...oldGroup, ...newGroup].every(entry => isInertEntry(entry))) {
       comparison.bookkeeping.push(path)
@@ -464,20 +473,19 @@ async function compareContent ({ registry, repository, oldLayers, newLayers, pla
   for (const [index, oldLayer] of oldLayers.entries()) {
     const newLayer = newLayers[index]
 
-    if (oldLayer.digest === newLayer.digest) {
-      continue
-    }
-
     if (!GZIP_LAYER_TYPES.has(oldLayer.mediaType) || !GZIP_LAYER_TYPES.has(newLayer.mediaType)) {
       return 'unsupported layer format'
     }
 
+    // A layer both images share is read as well: a hard link in it can point
+    // at a file that another layer changes.
+    const oldEntries = await readGzipLayerEntries(registry.streamBlob(repository, oldLayer.digest))
     const comparison = compareLayerEntries(
-      await readGzipLayerEntries(registry.streamBlob(repository, oldLayer.digest)),
-      await readGzipLayerEntries(registry.streamBlob(repository, newLayer.digest))
+      oldEntries,
+      oldLayer.digest === newLayer.digest ? oldEntries : await readGzipLayerEntries(registry.streamBlob(repository, newLayer.digest))
     )
 
-    platform.identicalEntries += comparison.identical
+    platform.identicalEntries += oldLayer.digest === newLayer.digest ? 0 : comparison.identical
     platform.bookkeepingPaths.push(...comparison.bookkeeping)
     platform.otherPaths.push(...comparison.violations)
     reordered ??= comparison.reordered

@@ -195,6 +195,23 @@ test('readGzipLayerEntries reads a compressed layer', async () => {
   assert.deepEqual(entries.map(entry => entry.path), LAYER.map(spec => spec.path))
 })
 
+test('readGzipLayerEntries closes its source when it refuses the archive', async () => {
+  const layer = gzipLayer([{ path: 'sparse', flag: 'S' }, { path: 'later', content: 'x'.repeat(200_000) }])
+  let closed = false
+
+  async function* download (): AsyncGenerator<Uint8Array> {
+    try {
+      yield* inChunks(layer, 16)
+    } finally {
+      closed = true
+    }
+  }
+
+  await assert.rejects(readGzipLayerEntries(download()), /unsupported entry type/)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(closed, true)
+})
+
 test('readGzipLayerEntries fails when the source fails after its last chunk', async () => {
   const layer = gzipLayer(LAYER)
 

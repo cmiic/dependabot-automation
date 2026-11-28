@@ -410,15 +410,23 @@ export async function* readTarEntries (source: AsyncIterable<Uint8Array>, limits
 // Reads a gzip-compressed layer to its end. An error from the source -- a
 // digest that does not match, a size limit -- surfaces here as a rejection.
 export async function readGzipLayerEntries (source: AsyncIterable<Uint8Array>, limits: Partial<TarLimits> = {}): Promise<TarEntry[]> {
+  const input = Readable.from(source)
   const gunzip = createGunzip()
   const entries: TarEntry[] = []
 
   // pipeline forwards a failure of the source into the gunzip stream; the loop
   // below is what reports it.
-  pipeline(Readable.from(source), gunzip, () => {})
+  pipeline(input, gunzip, () => {})
 
-  for await (const entry of readTarEntries(gunzip, limits)) {
-    entries.push(entry)
+  try {
+    for await (const entry of readTarEntries(gunzip, limits)) {
+      entries.push(entry)
+    }
+  } finally {
+    // An archive this refuses is not read to its end; the download behind it
+    // must not stay open for the rest of the run.
+    input.destroy()
+    gunzip.destroy()
   }
 
   return entries

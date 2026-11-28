@@ -5912,12 +5912,18 @@ async function* readTarEntries(source, limits = {}) {
   }
 }
 async function readGzipLayerEntries(source, limits = {}) {
+  const input = Readable.from(source);
   const gunzip = createGunzip();
   const entries = [];
-  pipeline(Readable.from(source), gunzip, () => {
+  pipeline(input, gunzip, () => {
   });
-  for await (const entry of readTarEntries(gunzip, limits)) {
-    entries.push(entry);
+  try {
+    for await (const entry of readTarEntries(gunzip, limits)) {
+      entries.push(entry);
+    }
+  } finally {
+    input.destroy();
+    gunzip.destroy();
   }
   return entries;
 }
@@ -6096,6 +6102,9 @@ function isBookkeepingPath(path6) {
 function isInertEntry(entry) {
   return entry.type === "directory" || entry.type === "file" && (entry.mode & 3657) === 0 && Object.keys(entry.xattrs).length === 0;
 }
+function linksIntoBookkeeping(path6, entries) {
+  return !isBookkeepingPath(path6) && entries.some((entry) => entry.type === "hardlink" && (extractionPath(entry.linkTarget) === null || isBookkeepingPath(entry.linkTarget)));
+}
 function entrySignature(entry) {
   return stableStringify([entry.type, entry.mode, entry.uid, entry.gid, entry.linkTarget, entry.device, entry.size, entry.sha256, entry.xattrs]);
 }
@@ -6119,7 +6128,9 @@ function compareLayerEntries(oldEntries, newEntries) {
     const oldGroup = before.get(path6) ?? [];
     const newGroup = after.get(path6) ?? [];
     const same = oldGroup.length === newGroup.length && oldGroup.every((entry, index) => entrySignature(entry) === entrySignature(newGroup[index]));
-    if (same) {
+    if (linksIntoBookkeeping(path6, [...oldGroup, ...newGroup])) {
+      comparison.violations.push(path6);
+    } else if (same) {
       comparison.identical += oldGroup.length;
     } else if (isBookkeepingPath(path6) && [...oldGroup, ...newGroup].every((entry) => isInertEntry(entry))) {
       comparison.bookkeeping.push(path6);
@@ -6164,17 +6175,15 @@ async function compareContent({ registry, repository, oldLayers, newLayers, plat
   let reordered = null;
   for (const [index, oldLayer] of oldLayers.entries()) {
     const newLayer = newLayers[index];
-    if (oldLayer.digest === newLayer.digest) {
-      continue;
-    }
     if (!GZIP_LAYER_TYPES.has(oldLayer.mediaType) || !GZIP_LAYER_TYPES.has(newLayer.mediaType)) {
       return "unsupported layer format";
     }
+    const oldEntries = await readGzipLayerEntries(registry.streamBlob(repository, oldLayer.digest));
     const comparison = compareLayerEntries(
-      await readGzipLayerEntries(registry.streamBlob(repository, oldLayer.digest)),
-      await readGzipLayerEntries(registry.streamBlob(repository, newLayer.digest))
+      oldEntries,
+      oldLayer.digest === newLayer.digest ? oldEntries : await readGzipLayerEntries(registry.streamBlob(repository, newLayer.digest))
     );
-    platform.identicalEntries += comparison.identical;
+    platform.identicalEntries += oldLayer.digest === newLayer.digest ? 0 : comparison.identical;
     platform.bookkeepingPaths.push(...comparison.bookkeeping);
     platform.otherPaths.push(...comparison.violations);
     reordered ??= comparison.reordered;

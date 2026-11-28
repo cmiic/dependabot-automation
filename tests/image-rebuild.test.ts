@@ -67,15 +67,15 @@ test('a rebuild on a newer base is verified on every platform', async () => {
   assert.equal(evidence.image, `${NODE}:${TAG}`)
 })
 
-test('a layer with the same digest on both sides is not downloaded', async () => {
+test('a layer with the same digest on both sides is read once', async () => {
   const world = scenario((newSpec, oldSpec) => {
     newSpec.appLayers[2] = oldSpec.appLayers[2]
   })
   const evidence = await collect(world)
 
   assert.equal(evidence.verified, true)
-  // Two rebuilt layers, old and new, on two platforms.
-  assert.equal(world.registry.streamed.length, 8)
+  // Two rebuilt layers, old and new, and the shared one, on two platforms.
+  assert.equal(world.registry.streamed.length, 10)
 })
 
 test('an entrypoint whose content changed under the same build step is not a rebuild', async () => {
@@ -257,6 +257,23 @@ test('the base can be declared in labels, or by the digest of its index', async 
   assert.equal(single.verified, true)
 })
 
+test('a hard link into the bookkeeping is found in a layer both images share', async () => {
+  // Identical on both sides down to the digest, so nothing in it differs; the
+  // log it shares its content with is in a layer that does.
+  const shared = [
+    { path: ENTRYPOINT, mode: 0o755, content: '#!/bin/sh\n', mtime: 1 },
+    { path: 'usr/local/bin/startup', flag: '1', linkTarget: 'var/log/dpkg.log', mtime: 1 }
+  ]
+  const evidence = await collect(scenario((newSpec, oldSpec) => {
+    oldSpec.appLayers[2] = shared
+    newSpec.appLayers[2] = shared
+  }))
+
+  assert.equal(evidence.verified, false)
+  assert.deepEqual(failures(evidence), ['same-content: 1 path(s) differ outside package-manager bookkeeping'])
+  assert.deepEqual(evidence.platforms[0].otherPaths, ['usr/local/bin/startup'])
+})
+
 test('the same files in another order are not a rebuild', async () => {
   const link = { path: 'usr/local/bin/entrypoint', flag: '1', linkTarget: ENTRYPOINT }
   const evidence = await collect(scenario((newSpec, oldSpec) => {
@@ -331,6 +348,23 @@ test('compareLayerEntries notices the same entries in another order', () => {
   assert.equal(compareLayerEntries([log('a'), tool, link], [tool, log('b'), link]).reordered, null)
   assert.equal(compareLayerEntries([tool, link], [tool, link, log('b')]).reordered, null)
   assert.equal(compareLayerEntries([log('a'), tool, link], [log('b'), link, tool]).reordered, 'usr/bin/alias')
+})
+
+test('compareLayerEntries refuses a hard link from outside the bookkeeping into it', () => {
+  const link = (path: string, linkTarget: string): TarEntry => entry(path, { type: 'hardlink', linkTarget, size: 0, sha256: '' })
+  const log = (sha256: string): TarEntry => entry('var/log/startup', { sha256 })
+
+  // The link is the same entry on both sides, and a different file.
+  assert.deepEqual(
+    compareLayerEntries([log('a'), link('usr/bin/tool', 'var/log/startup')], [log('b'), link('usr/bin/tool', 'var/log/startup')]),
+    { identical: 0, bookkeeping: ['var/log/startup'], violations: ['usr/bin/tool'], reordered: null }
+  )
+  // The file it shares may live in another layer, so the target alone decides.
+  assert.deepEqual(compareLayerEntries([link('usr/bin/tool', './etc/shadow')], [link('usr/bin/tool', './etc/shadow')]).violations, ['usr/bin/tool'])
+  assert.deepEqual(compareLayerEntries([link('usr/bin/tool', 'usr/../var/log/x')], [link('usr/bin/tool', 'usr/../var/log/x')]).violations, ['usr/bin/tool'])
+  // Links that stay on one side of the line are compared like any entry.
+  assert.deepEqual(compareLayerEntries([link('usr/bin/tool', 'usr/bin/other')], [link('usr/bin/tool', 'usr/bin/other')]).violations, [])
+  assert.deepEqual(compareLayerEntries([link('var/log/b', 'var/log/a')], [link('var/log/b', 'var/log/a')]).violations, [])
 })
 
 test('isBookkeepingPath accepts the listed files and trees and nothing near them', () => {
