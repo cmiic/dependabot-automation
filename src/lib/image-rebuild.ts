@@ -307,6 +307,12 @@ function declaredBase (image: PlatformImage): DeclaredBase | string {
     return 'declares a base image that cannot be read'
   }
 
+  // Without a tag there is no telling whether old and new follow the same
+  // line of the base image.
+  if (reference.tag === null) {
+    return 'declares a base image without a tag'
+  }
+
   return { name, repository: normalizeImageName(reference.name), tag: reference.tag, digest }
 }
 

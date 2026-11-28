@@ -161,6 +161,10 @@ test('readTarEntries refuses an entry that tar readers would extract differently
   // A global header after an extended one: one reader then forgets the latter.
   await assert.rejects(read(tarArchive([pax, { path: 'pax_global_header', flag: 'g', content: '9 a=b\n' }, { path: 'usr/bin/tool' }])), /global header between an entry and its extended header/)
   await assert.rejects(read(tarArchive([tarLongName(), { path: 'pax_global_header', flag: 'g', content: '9 a=b\n' }, { path: 'usr/bin/tool' }])), /global header between an entry and its extended header/)
+  // A global record that names or owns the entries after it: some readers
+  // apply it, others do not.
+  await assert.rejects(read(tarArchive([{ path: 'pax_global_header', flag: 'g', content: '18 path=var/log/x\n' }, { path: 'usr/bin/tool' }])), /global header that changes the entries after it/)
+  await assert.rejects(read(tarArchive([{ path: 'pax_global_header', flag: 'g', content: '12 uid=1000\n' }, { path: 'usr/bin/tool' }])), /global header that changes the entries after it/)
 })
 
 test('readTarEntries stops at the end-of-archive marker and reads the source to its end', async () => {

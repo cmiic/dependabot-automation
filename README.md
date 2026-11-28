@@ -84,8 +84,8 @@ Publishers of base images rebuild a version tag whenever the image below it gets
 | --- | --- |
 | `tag-current` | The tag resolves to the new digest at the time of the evaluation. |
 | `same-platforms` | The old and the new image list the same platforms. |
-| `same-config` | The image config is the same: environment, entrypoint, command, user, health check, `ONBUILD` triggers, labels and every other field. Only the label `org.opencontainers.image.created` is left out. |
-| `base-declared` | Both images name their base image and its digest (`org.opencontainers.image.base.name` and `.base.digest`), the base is the same repository and tag in both, and that repository is in `trusted-images`. |
+| `same-config` | The platform and the runtime config are the same: environment, entrypoint, command, user, health check, `ONBUILD` triggers, labels and every other field of `config`. Only the label `org.opencontainers.image.created` is left out. The build history and the layer ids, which every rebuild changes, are not compared; `same-content` compares the files instead. |
+| `base-declared` | Both images name their base image and its digest (`org.opencontainers.image.base.name` and `.base.digest`), the base is the same repository and tag in both (a base named without a tag fails), and that repository is in `trusted-images`. |
 | `base-genuine` | Each image starts with exactly the layers of the base it names, fetched by digest from the base image's own repository. |
 | `same-content` | Above the base, both images have the same number of layers and the same files in the same order: same path, type, mode, owner, link target, extended attributes and content. |
 

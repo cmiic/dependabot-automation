@@ -213,6 +213,12 @@ test('the base image must be declared, unchanged in name and trusted', async () 
   }))
   assert.deepEqual(failures(moved), ['base-declared: base image changed from debian:trixie-slim to debian:forky-slim'])
 
+  const untagged = await collect(scenario((newSpec, oldSpec) => {
+    newSpec.baseName = 'debian'
+    oldSpec.baseName = 'debian'
+  }))
+  assert.deepEqual(failures(untagged), ['base-declared: new image declares a base image without a tag'])
+
   const world = scenario()
   const untrusted = await collect(world, [NODE])
   assert.deepEqual(failures(untrusted), ['base-declared: base image docker.io/library/debian is not in trusted-images'])
@@ -473,7 +479,7 @@ test('listPlatforms separates images from attestations and notices duplicates', 
 
 test('inlineCode keeps registry text inside its code span', () => {
   assert.equal(inlineCode('1274f3ee'), '`1274f3ee`')
-  assert.equal(inlineCode('a`b` @octocat\n::error::x | <img> ‮\u0007'), '`a\'b\' octocat ::error::x img`')
+  assert.equal(inlineCode('a`b` @octocat\n::error::x | <img> \u202e\u0007'), '`a\'b\' octocat ::error::x img`')
   assert.equal(inlineCode(''), '`(empty)`')
   // A byte of a file name that is not UTF-8.
   assert.equal(inlineCode('caf\udce9'), '`caf\\xe9`')

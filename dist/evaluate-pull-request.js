@@ -5648,6 +5648,7 @@ var DEFAULT_LIMITS = {
   maxEntries: 1e6
 };
 var XATTR_PREFIXES = ["SCHILY.xattr.", "LIBARCHIVE.xattr."];
+var INERT_GLOBAL_RECORDS = /* @__PURE__ */ new Set(["comment", "mtime", "atime", "ctime"]);
 var ENTRY_TYPES = {
   "0": "file",
   "\0": "file",
@@ -5870,7 +5871,11 @@ async function* readTarEntries(source, limits = {}) {
       if (isPending(overrides)) {
         throw new TarError("global header between an entry and its extended header");
       }
-      await readMetadata(reader, headerSize);
+      for (const key of parsePaxRecords(await readMetadata(reader, headerSize)).keys()) {
+        if (!INERT_GLOBAL_RECORDS.has(key)) {
+          throw new TarError("global header that changes the entries after it");
+        }
+      }
       continue;
     }
     if (flag === "L" || flag === "K") {
@@ -6071,6 +6076,9 @@ function declaredBase(image) {
   const reference = parseImageReference(name);
   if (reference === null || !DIGEST2.test(digest)) {
     return "declares a base image that cannot be read";
+  }
+  if (reference.tag === null) {
+    return "declares a base image without a tag";
   }
   return { name, repository: normalizeImageName(reference.name), tag: reference.tag, digest };
 }

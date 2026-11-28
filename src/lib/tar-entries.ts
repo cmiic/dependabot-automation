@@ -38,6 +38,8 @@ const DEFAULT_LIMITS: TarLimits = {
   maxEntries: 1_000_000
 }
 const XATTR_PREFIXES = ['SCHILY.xattr.', 'LIBARCHIVE.xattr.']
+// Global pax records that change nothing this reader reports about an entry.
+const INERT_GLOBAL_RECORDS = new Set(['comment', 'mtime', 'atime', 'ctime'])
 const ENTRY_TYPES: Record<string, TarEntryType> = {
   '0': 'file',
   '\0': 'file',
@@ -352,7 +354,14 @@ export async function* readTarEntries (source: AsyncIterable<Uint8Array>, limits
         throw new TarError('global header between an entry and its extended header')
       }
 
-      await readMetadata(reader, headerSize)
+      // A global record such as a path or an owner applies to every entry
+      // after it for some readers and to none for others.
+      for (const key of parsePaxRecords(await readMetadata(reader, headerSize)).keys()) {
+        if (!INERT_GLOBAL_RECORDS.has(key)) {
+          throw new TarError('global header that changes the entries after it')
+        }
+      }
+
       continue
     }
 
