@@ -258,6 +258,7 @@ Shared inputs:
 
 - `github-token`: required
 - `quarantine-days`: default `3`
+  A whole number of days, `0` or more. A missing or blank value uses the default; anything else, such as a negative or fractional number, fails the run before a pull request is processed.
   Since July 2026, Dependabot version updates apply a 3-day package cooldown by default before a PR is even opened, so new releases are already at least three days old on arrival. The exception is a registry that gives Dependabot no publication date, such as GHCR: Dependabot then opens the PR straight away with a warning, and `fallback-cooldown-days` makes up for the missing wait. Stacking the full default quarantine on top of that mostly adds latency; `quarantine-days: "1"` (as in the examples above) is usually enough. Note that security updates skip the cooldown, so the quarantine is still the only delay for those. The default remains `3` so existing setups keep their behavior unchanged; expect it to be lowered in a future major version.
 
 `merge`-only inputs:

@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import type { TestContext } from 'node:test'
+import type { Mock, TestContext } from 'node:test'
 
 import type { ApprovalCommentPayload } from '../src/lib/approval-signal.ts'
 import type { IssueComment } from '../src/lib/github.ts'
@@ -33,6 +33,7 @@ interface Run {
 interface Options {
   mode?: string
   extraDays?: string
+  quarantineDays?: string
   trusted?: string[]
   // The evaluation comment already on the pull request, written for its head.
   existing?: (head: string) => IssueComment
@@ -110,7 +111,7 @@ async function evaluate (t: TestContext, world: Scenario, options: Options = {})
     GITHUB_TOKEN: 'test-token',
     GITHUB_REPOSITORY: 'owner/repo',
     GITHUB_API_URL: 'https://api.github.test',
-    QUARANTINE_DAYS: '1',
+    QUARANTINE_DAYS: options.quarantineDays ?? '1',
     FALLBACK_COOLDOWN_DAYS: '3',
     ALLOWED_ECOSYSTEMS: 'docker,docker_compose',
     METADATA_PACKAGE_ECOSYSTEM: 'docker',
@@ -293,6 +294,25 @@ test('a head that was verified earlier keeps its wait on a rerun', async (t) => 
   const waiting = await evaluate(t, world, { mode: 'verified-rebuild', existing: earlier(world, 2, 'approved-as-rebuild') })
   assert.equal(waiting.outputs['quarantine-passed'], 'false')
 })
+
+test('a blank quarantine-days waits the default three days', async (t) => {
+  const world = scenario()
+  // Two extra days for the verified rebuild, then the default three.
+  const passed = await evaluate(t, world, { mode: 'verified-rebuild', quarantineDays: '', existing: earlier(world, 5, 'approved-as-rebuild') })
+  assert.equal(passed.outputs['quarantine-passed'], 'true')
+  assert.match(passed.logs, /Waiting 2 day\(s\) before the 3-day quarantine\./)
+
+  const waiting = await evaluate(t, world, { mode: 'verified-rebuild', quarantineDays: '', existing: earlier(world, 4, 'approved-as-rebuild') })
+  assert.equal(waiting.outputs['quarantine-passed'], 'false')
+  assert.equal(waiting.outputs.reason, 'waiting-for-quarantine')
+})
+
+for (const value of ['abc', '-1', '1.5']) {
+  test(`quarantine-days "${value}" fails the evaluation before any request is sent`, async (t) => {
+    await assert.rejects(evaluate(t, scenario(), { mode: 'verified-rebuild', quarantineDays: value }), /quarantine-days must be a whole number of days/)
+    assert.equal((globalThis.fetch as Mock<typeof fetch>).mock.callCount(), 0)
+  })
+}
 
 test('a rebuild that no longer verifies loses its approval and the days recorded for it', async (t) => {
   const world = scenario()

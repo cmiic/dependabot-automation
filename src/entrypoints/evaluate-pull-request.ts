@@ -11,6 +11,7 @@ import {
   parseApprovalComment,
   parseDigestOnlyExtraDays,
   parseFallbackCooldownDays,
+  parseQuarantineDays,
   requiredApprovalAgeDays,
   resolveApprovalCheckedAt,
   resolveApprovalCooldownDays
@@ -93,7 +94,7 @@ if (pullRequest.user?.login !== 'dependabot[bot]') {
 }
 
 const token = process.env.GITHUB_TOKEN
-const quarantineDays = Number.parseInt(process.env.QUARANTINE_DAYS ?? '3', 10)
+const quarantineDays = parseQuarantineDays(process.env.QUARANTINE_DAYS)
 const fallbackCooldownDays = parseFallbackCooldownDays(process.env.FALLBACK_COOLDOWN_DAYS)
 const digestOnlyMode = parseDigestOnlyMode(process.env.DIGEST_ONLY_UPDATES)
 const digestOnlyExtraDays = parseDigestOnlyExtraDays(process.env.DIGEST_ONLY_EXTRA_DAYS)

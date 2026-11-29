@@ -195,6 +195,12 @@ function parseWholeDays (raw: string | null | undefined, input: string, fallback
   return days
 }
 
+// Both actions read this one. A value that parses to NaN makes every age
+// comparison false, which the cron would take for a wait that is already over.
+export function parseQuarantineDays (raw: string | null | undefined): number {
+  return parseWholeDays(raw, 'quarantine-days', 3)
+}
+
 export function parseFallbackCooldownDays (raw: string | null | undefined): number {
   return parseWholeDays(raw, 'fallback-cooldown-days', 3)
 }
