@@ -6667,7 +6667,10 @@ var REGISTRIES = {
     api: "registry-1.docker.io",
     tokenUrl: "https://auth.docker.io/token",
     service: "registry.docker.io",
-    redirectSuffixes: [".docker.com"]
+    redirectSuffixes: [".docker.com"],
+    // Docker Hub's own blob bucket: some clients are sent there and not to the
+    // CDN. Named in full, since a suffix would cover every bucket on S3.
+    redirectHosts: ["docker-images-prod.s3.dualstack.us-east-1.amazonaws.com"]
   }
 };
 var DEFAULT_REGISTRY_LIMITS = {
@@ -6697,7 +6700,7 @@ function describeFailure(error) {
 }
 function redirectTarget(host, from, location) {
   const next = new URL(location, from);
-  const allowedHost = next.hostname === host.api || host.redirectSuffixes.some((suffix) => next.hostname.endsWith(suffix));
+  const allowedHost = next.hostname === host.api || host.redirectHosts.includes(next.hostname) || host.redirectSuffixes.some((suffix) => next.hostname.endsWith(suffix));
   if (next.protocol !== "https:" || next.port !== "" || next.username !== "" || next.password !== "" || !allowedHost) {
     throw new RegistryError(`redirect outside the registry refused: ${next.protocol}//${next.host}`);
   }
