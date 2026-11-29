@@ -30,6 +30,7 @@ export interface PullRequest extends PullRequestSummary {
 }
 
 export interface PullRequestReview {
+  body?: string | null
   id: number
   user?: GitHubUser | null
   state: string

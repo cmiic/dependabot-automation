@@ -48,6 +48,8 @@ type Fixture = {
   snapshots?: Record<number, PullRequest[]>
   comments?: Record<number, IssueComment[][]>
   reviews?: PullRequestReview[]
+  vetoOperators?: string
+  reviewReads?: PullRequestReview[][]
   reviewer?: string
   reviewStatus?: number
   mergeStatus?: number
@@ -64,6 +66,7 @@ async function runCron (t: TestContext, fixture: Fixture = {}) {
     GITHUB_GRAPHQL_URL: 'https://api.github.test/graphql',
     QUARANTINE_DAYS: '3',
     MERGE_METHOD: 'squash',
+    VETO_OPERATORS: fixture.vetoOperators,
     APPROVE_PULL_REQUESTS: fixture.enabled
   }
   const original = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]))
@@ -101,7 +104,10 @@ async function runCron (t: TestContext, fixture: Fixture = {}) {
       const history = fixture.comments?.[number] ?? [[signal(number)]]
       return Response.json(history[Math.min(count, history.length - 1)])
     }
-    if (path.endsWith('/reviews')) return Response.json(fixture.reviews ?? [])
+    if (path.endsWith('/reviews')) {
+      const history = fixture.reviewReads ?? [fixture.reviews ?? []]
+      return Response.json(history[Math.min(count, history.length - 1)])
+    }
     const pull = pulls.find(item => item.number === number)
     assert.ok(pull, `Unexpected request: ${url}`)
     const history = fixture.snapshots?.[number] ?? [pull]
@@ -264,4 +270,56 @@ test('merge refusal after approval does not advance the next candidate', async (
 
 test('invalid approval input fails before any API calls', async (t) => {
   await assert.rejects(runCron(t, { enabled: 'yes' }), /APPROVE_PULL_REQUESTS must be true or false/)
+})
+
+const vetoReview: PullRequestReview = {
+  id: 42,
+  user: { login: 'operator' },
+  state: 'CHANGES_REQUESTED',
+  commit_id: 'head-1',
+  body: '<!-- dependabot-automation:operator-veto -->\nOperator veto: unexpected network access'
+}
+
+test('operator veto overrides approval and disarms already-enabled auto-merge', async (t) => {
+  const result = await runCron(t, {
+    enabled: 'true', vetoOperators: 'Operator', reviews: [vetoReview], pulls: [pr(1, { auto_merge: {} })]
+  })
+  assert.equal(result.mutations.length, 1)
+  assert.match(String(result.mutations[0]?.body.query), /disablePullRequestAutoMerge/)
+  assert.match(result.logs, /Operator veto/)
+})
+
+test('a veto arriving after candidate discovery stops action on a clean PR', async (t) => {
+  const result = await runCron(t, {
+    enabled: 'true', vetoOperators: 'operator', reviewReads: [[], [vetoReview]],
+    pulls: [pr(1, { mergeable_state: 'clean' })]
+  })
+  assert.equal(result.mutations.length, 0)
+})
+
+test('a veto submitted on an earlier head still holds after a rebase', async (t) => {
+  const result = await runCron(t, {
+    enabled: 'true', vetoOperators: 'operator', reviews: [{ ...vetoReview, commit_id: 'before-rebase' }],
+    pulls: [pr(1, { mergeable_state: 'clean' })]
+  })
+  assert.equal(result.mutations.length, 0)
+  assert.equal(result.counts['merged-count'], 0)
+  assert.match(result.logs, /Operator veto by operator/)
+})
+
+test('dismissed, unmarked and unauthorized reviews do not revoke approval', async (t) => {
+  const result = await runCron(t, {
+    vetoOperators: 'operator', pulls: [pr(1, { mergeable_state: 'clean' })],
+    reviews: [
+      { ...vetoReview, user: { login: 'outsider' } }, { ...vetoReview, state: 'DISMISSED' },
+      { ...vetoReview, body: 'ordinary review' },
+      { ...vetoReview, body: `Looks wrong.\n${vetoReview.body}` }
+    ]
+  })
+  assert.equal(result.counts['merged-count'], 1)
+})
+
+test('without configured operators a marked review is ignored', async (t) => {
+  const result = await runCron(t, { reviews: [vetoReview], pulls: [pr(1, { mergeable_state: 'clean' })] })
+  assert.equal(result.counts['merged-count'], 1)
 })

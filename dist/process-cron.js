@@ -311,6 +311,8 @@ var approvalInput = process.env.APPROVE_PULL_REQUESTS ?? "false";
 if (approvalInput !== "true" && approvalInput !== "false") {
   throw new Error("APPROVE_PULL_REQUESTS must be true or false");
 }
+var OPERATOR_VETO_MARKER = "<!-- dependabot-automation:operator-veto -->";
+var vetoOperators = new Set((process.env.VETO_OPERATORS ?? "").toLowerCase().split(",").map((login) => login.trim()).filter(Boolean));
 var approvePullRequests = approvalInput === "true";
 var reviewerLogin;
 var github = new GitHubClient({ token });
@@ -331,6 +333,9 @@ for (const pullRequestSummary of dependabotPullRequests) {
   console.log(`  Created: ${pullRequestSummary.created_at}`);
   try {
     const pullRequest = await github.getPullRequest(pullRequestSummary.number);
+    if (await hasOperatorVeto(pullRequest)) {
+      continue;
+    }
     const comments = await github.listIssueComments(pullRequestSummary.number);
     const checkedAt = getEligibleCheckedAt(pullRequest, comments);
     if (!checkedAt) {
@@ -527,6 +532,15 @@ function getEligibleCheckedAt(pullRequest, comments) {
 function canApprove(pullRequest) {
   return !pullRequest.draft && ["clean", "blocked", "unstable"].includes(pullRequest.mergeable_state ?? "");
 }
+async function hasOperatorVeto(pullRequest) {
+  if (vetoOperators.size === 0) return false;
+  const reviews = await github.listPullRequestReviews(pullRequest.number);
+  const veto = reviews.find((review) => review.state === "CHANGES_REQUESTED" && vetoOperators.has(review.user?.login?.toLowerCase() ?? "") && review.body?.split(/\r?\n/, 1)[0] === OPERATOR_VETO_MARKER);
+  if (!veto) return false;
+  console.log(`  Operator veto by ${veto.user?.login} (review ${veto.id}); skipping approval and merge until it is dismissed`);
+  if (pullRequest.auto_merge) await github.disablePullRequestAutoMerge(pullRequest.node_id);
+  return true;
+}
 async function refreshCandidate(expected) {
   return validateCandidate(expected, await github.getPullRequest(expected.number));
 }
@@ -545,5 +559,6 @@ async function validateCandidate(expected, current) {
     }
     return null;
   }
+  if (await hasOperatorVeto(current)) return null;
   return current;
 }
