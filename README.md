@@ -188,6 +188,17 @@ jobs:
           quarantine-days: "1"
 ```
 
+### Approval comment trust
+
+Cron trusts approval comments authored by `github-actions[bot]`. Every workflow in your repository that comments with the default `GITHUB_TOKEN` posts under that same identity, so the author check does not single out the `merge` action.
+
+If other workflows comment on Dependabot PRs:
+
+- Keep user-controlled text below a fixed, workflow-owned heading. The approval parser recognizes its marker, `<!-- dependabot-automation:approval`, only at the very start of a comment.
+- Make sure user input cannot direct a workflow to overwrite an existing approval comment.
+
+The head SHA check binds an approval to a revision. Making sure that only the `merge` action can produce or alter a comment that cron accepts as approval is up to the consuming repository.
+
 ### Required pull request approvals
 
 The evaluation comment is an internal policy signal, not a GitHub approving review. To satisfy a ruleset requiring one approval with an automated review, opt in on the `cron` step:
@@ -314,7 +325,7 @@ Shared inputs:
 
 ## Notes
 
-- Cron requires the latest machine-written approval comment from `github-actions[bot]` to say `approved` for the current PR head SHA.
+- Cron requires the latest machine-written approval comment from `github-actions[bot]` to say `approved` for the current PR head SHA. Other workflows post under that identity too; see [Approval comment trust](#approval-comment-trust).
 - The quarantine timer is anchored to the first evaluation timestamp for the dependency versions being updated, not the PR creation time. Rebases that do not change the dependency versions preserve the original timer.
 - Wrapper workflows own triggers and permissions; this repository owns the evaluation and merge behavior.
 - Upgrade `merge` and `cron` together. The cron reads the days the merge action records in the approval comment, for a missed cooldown and for a digest-only update; a cron before `v2.3.0` ignores them and would merge after the quarantine alone.
