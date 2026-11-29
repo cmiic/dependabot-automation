@@ -9,6 +9,7 @@ const NODE = 'docker.io/library/node'
 const API = 'https://registry-1.docker.io/v2/library/node'
 const TOKEN_URL = 'https://auth.docker.io/token?service=registry.docker.io&scope=repository%3Alibrary%2Fnode%3Apull'
 const CDN = 'https://production.cloudfront.docker.com/blobs/data'
+const BUCKET = 'https://docker-images-prod.s3.dualstack.us-east-1.amazonaws.com/registry-v2/docker/registry/v2/blobs/data?X-Amz-Signature=abc'
 
 interface Call {
   url: string
@@ -120,6 +121,21 @@ test('getJson follows a blob redirect to the registry CDN without the token', as
   ])
 })
 
+test('getJson follows a blob redirect to the registry bucket without the token', async (t) => {
+  const config = JSON.stringify({ architecture: 'arm64' })
+  const digest = digestOf(config)
+  const calls = mockRegistry(t, {
+    [`GET ${API}/blobs/${digest}`]: () => redirect(BUCKET),
+    [`GET ${BUCKET}`]: () => new Response(config)
+  })
+
+  assert.deepEqual(await new RegistryReader().getJson(NODE, digest), { architecture: 'arm64' })
+  assert.deepEqual(calls.slice(1), [
+    { url: `${API}/blobs/${digest}`, method: 'GET', authorization: 'Bearer pull-token', redirect: 'manual' },
+    { url: BUCKET, method: 'GET', authorization: null, redirect: 'manual' }
+  ])
+})
+
 test('a redirect that leaves the registry is refused before it is followed', async (t) => {
   const digest = digestOf('{}')
 
@@ -130,6 +146,10 @@ test('a redirect that leaves the registry is refused before it is followed', asy
     'https://user:secret@production.cloudfront.docker.com/blob',
     'https://production.cloudfront.docker.com.evil.example/blob',
     'https://evildocker.com/blob',
+    'https://other-bucket.s3.dualstack.us-east-1.amazonaws.com/blob',
+    'https://docker-images-prod.s3.dualstack.eu-west-1.amazonaws.com/blob',
+    'https://docker-images-prod.s3.dualstack.us-east-1.amazonaws.com.evil.example/blob',
+    'http://docker-images-prod.s3.dualstack.us-east-1.amazonaws.com/blob',
     'https://169.254.169.254/latest/meta-data'
   ]) {
     const calls = mockRegistry(t, { [`GET ${API}/blobs/${digest}`]: () => redirect(location) })
