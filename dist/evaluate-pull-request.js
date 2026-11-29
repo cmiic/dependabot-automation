@@ -4982,6 +4982,9 @@ function parseWholeDays(raw, input, fallback) {
   }
   return days;
 }
+function parseQuarantineDays(raw) {
+  return parseWholeDays(raw, "quarantine-days", 3);
+}
 function parseFallbackCooldownDays(raw) {
   return parseWholeDays(raw, "fallback-cooldown-days", 3);
 }
@@ -7386,7 +7389,7 @@ if (pullRequest.user?.login !== "dependabot[bot]") {
   process.exit(0);
 }
 var token = process.env.GITHUB_TOKEN;
-var quarantineDays = Number.parseInt(process.env.QUARANTINE_DAYS ?? "3", 10);
+var quarantineDays = parseQuarantineDays(process.env.QUARANTINE_DAYS);
 var fallbackCooldownDays = parseFallbackCooldownDays(process.env.FALLBACK_COOLDOWN_DAYS);
 var digestOnlyMode = parseDigestOnlyMode(process.env.DIGEST_ONLY_UPDATES);
 var digestOnlyExtraDays = parseDigestOnlyExtraDays(process.env.DIGEST_ONLY_EXTRA_DAYS);

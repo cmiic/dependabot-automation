@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import type { ApprovalCommentPayload } from '../lib/approval-signal.ts'
 import type { IssueComment, PullRequest } from '../lib/github.ts'
 
-import { getApprovalCheckedAt, getApprovalCooldownDays, parseApprovalComment, requiredApprovalAgeDays } from '../lib/approval-signal.ts'
+import { getApprovalCheckedAt, getApprovalCooldownDays, parseApprovalComment, parseQuarantineDays, requiredApprovalAgeDays } from '../lib/approval-signal.ts'
 import { GitHubClient, GitHubRequestError, calculateAgeDays, hasCurrentApproval, normalizeMergeMethod } from '../lib/github.ts'
 
 type ApprovalCommentEntry = {
@@ -78,7 +78,7 @@ function isAutoMergeAlreadyEnabledError (error: unknown): boolean {
 }
 
 const token = process.env.GITHUB_TOKEN
-const quarantineDays = Number.parseInt(process.env.QUARANTINE_DAYS ?? '3', 10)
+const quarantineDays = parseQuarantineDays(process.env.QUARANTINE_DAYS)
 const mergeMethod = normalizeMergeMethod(process.env.MERGE_METHOD)
 const approvalInput = process.env.APPROVE_PULL_REQUESTS ?? 'false'
 if (approvalInput !== 'true' && approvalInput !== 'false') {

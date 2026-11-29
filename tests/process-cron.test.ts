@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import type { TestContext } from 'node:test'
+import type { Mock, TestContext } from 'node:test'
 
 import type { IssueComment, PullRequest, PullRequestReview } from '../src/lib/github.ts'
 import { buildApprovalComment } from '../src/lib/approval-signal.ts'
@@ -49,6 +49,7 @@ type Fixture = {
   comments?: Record<number, IssueComment[][]>
   reviews?: PullRequestReview[]
   vetoOperators?: string
+  quarantineDays?: string
   reviewReads?: PullRequestReview[][]
   reviewer?: string
   reviewStatus?: number
@@ -64,7 +65,7 @@ async function runCron (t: TestContext, fixture: Fixture = {}) {
     GITHUB_REPOSITORY: 'owner/repo',
     GITHUB_API_URL: 'https://api.github.test',
     GITHUB_GRAPHQL_URL: 'https://api.github.test/graphql',
-    QUARANTINE_DAYS: '3',
+    QUARANTINE_DAYS: fixture.quarantineDays ?? '3',
     MERGE_METHOD: 'squash',
     VETO_OPERATORS: fixture.vetoOperators,
     APPROVE_PULL_REQUESTS: fixture.enabled
@@ -125,6 +126,27 @@ async function runCron (t: TestContext, fixture: Fixture = {}) {
     }
     rmSync(directory, { recursive: true, force: true })
   }
+}
+
+test('a blank quarantine-days waits the default three days', async (t) => {
+  const waiting = await runCron(t, { quarantineDays: '', comments: { 1: [[signal(1, { age: 2 })]] } })
+  assert.equal(waiting.mutations.length, 0)
+  assert.match(waiting.logs, /Waiting for quarantine \(2 < 3 days since approval\)/)
+
+  const passed = await runCron(t, { quarantineDays: '', comments: { 1: [[signal(1, { age: 3 })]] } })
+  assert.equal(passed.counts['quarantine-passed-count'], 1)
+})
+
+test('quarantine-days "0" is a valid wait of no days', async (t) => {
+  const result = await runCron(t, { quarantineDays: '0', comments: { 1: [[signal(1, { age: 0 })]] } })
+  assert.equal(result.counts['quarantine-passed-count'], 1)
+})
+
+for (const value of ['abc', '-1', '1.5']) {
+  test(`quarantine-days "${value}" fails the run before any request is sent`, async (t) => {
+    await assert.rejects(runCron(t, { quarantineDays: value }), /quarantine-days must be a whole number of days/)
+    assert.equal((globalThis.fetch as Mock<typeof fetch>).mock.callCount(), 0)
+  })
 }
 
 test('approval is disabled by default and the existing auto-merge path remains available', async (t) => {

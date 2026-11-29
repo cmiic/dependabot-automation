@@ -6,7 +6,7 @@ inputs:
     description: GitHub token with contents:read and pull-requests:write permissions on GitHub.com.
     required: true
   quarantine-days:
-    description: Minimum approval age before the cron action may enable auto-merge.
+    description: Minimum approval age before the cron action may enable auto-merge. A whole number of days, 0 or more; blank uses the default and anything else fails the run.
     required: false
     default: "3"
   fallback-cooldown-days:

@@ -21,6 +21,20 @@ function getApprovalCheckedAt(payload, comment) {
   }
   return payload.checkedAt;
 }
+function parseWholeDays(raw, input, fallback) {
+  const value = (raw ?? "").trim();
+  if (value === "") {
+    return fallback;
+  }
+  const days = /^\d+$/.test(value) ? Number.parseInt(value, 10) : Number.NaN;
+  if (!Number.isSafeInteger(days)) {
+    throw new TypeError(`${input} must be a whole number of days, got "${value}"`);
+  }
+  return days;
+}
+function parseQuarantineDays(raw) {
+  return parseWholeDays(raw, "quarantine-days", 3);
+}
 function getApprovalCooldownDays(payload) {
   const value = payload?.cooldownDays;
   if (value === void 0) {
@@ -305,7 +319,7 @@ function isAutoMergeAlreadyEnabledError(error) {
   return errorMessageMatches(error, /auto[- ]?merge.*already|already has auto[- ]?merge/i);
 }
 var token = process.env.GITHUB_TOKEN;
-var quarantineDays = Number.parseInt(process.env.QUARANTINE_DAYS ?? "3", 10);
+var quarantineDays = parseQuarantineDays(process.env.QUARANTINE_DAYS);
 var mergeMethod = normalizeMergeMethod(process.env.MERGE_METHOD);
 var approvalInput = process.env.APPROVE_PULL_REQUESTS ?? "false";
 if (approvalInput !== "true" && approvalInput !== "false") {
