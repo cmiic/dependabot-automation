@@ -30,7 +30,7 @@
     "toml": "5.0.1"
   },
   "devDependencies": {
-    "@stylistic/eslint-plugin": "5.10.0",
+    "@stylistic/eslint-plugin": "6.0.1",
     "@types/node": "26.6.11",
     "@eslint/js": "10.0.1",
     "esbuild": "0.28.2",
