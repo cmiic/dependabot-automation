@@ -216,7 +216,8 @@ test('draft flag prevents approval even when mergeable_state is clean', async (t
 
 test('existing approval from the token identity avoids duplicate reviews', async (t) => {
   const result = await runCron(t, {
-    enabled: 'true', reviewer: 'custom-bot[bot]',
+    enabled: 'true',
+    reviewer: 'custom-bot[bot]',
     reviews: [{ id: 1, user: { login: 'custom-bot[bot]' }, state: 'APPROVED', commit_id: 'head-1' }]
   })
   assert.equal(result.mutations.length, 1)
@@ -230,7 +231,8 @@ for (const review of [
 ]) {
   test(`a ${review.state} review on ${review.commit_id} by ${review.login} does not suppress approval`, async (t) => {
     const result = await runCron(t, {
-      enabled: 'true', reviews: [{ id: 1, user: { login: review.login }, state: review.state, commit_id: review.commit_id }]
+      enabled: 'true',
+      reviews: [{ id: 1, user: { login: review.login }, state: review.state, commit_id: review.commit_id }]
     })
     assert.equal(result.mutations[0].body.event, 'APPROVE')
   })
@@ -239,7 +241,8 @@ for (const review of [
 test('head changes during review lookup prevent approval and disable existing auto-merge', async (t) => {
   const current = pr(1, { auto_merge: {} })
   const result = await runCron(t, {
-    enabled: 'true', pulls: [current, pr(2)],
+    enabled: 'true',
+    pulls: [current, pr(2)],
     snapshots: { 1: [current, current, { ...current, head: { sha: 'new' } }] }
   })
   assert.equal(result.mutations.length, 1)
@@ -248,14 +251,16 @@ test('head changes during review lookup prevent approval and disable existing au
 
 test('signal rejected during review lookup prevents approval', async (t) => {
   const result = await runCron(t, {
-    enabled: 'true', comments: { 1: [[signal()], [signal()], [signal(1, { status: 'rejected' })]] }
+    enabled: 'true',
+    comments: { 1: [[signal()], [signal()], [signal(1, { status: 'rejected' })]] }
   })
   assert.equal(result.mutations.length, 0)
 })
 
 test('head changes after approval stop further merges and hold the queue', async (t) => {
   const result = await runCron(t, {
-    enabled: 'true', pulls: [pr(), pr(2)],
+    enabled: 'true',
+    pulls: [pr(), pr(2)],
     snapshots: { 1: [pr(), pr(), pr(), pr(1, { head: { sha: 'new' } })] }
   })
   assert.equal(result.mutations.length, 1)
@@ -265,7 +270,8 @@ test('head changes after approval stop further merges and hold the queue', async
 for (const state of ['unknown', 'behind']) {
   test(`approval holds the queue when the refreshed state becomes ${state}`, async (t) => {
     const result = await runCron(t, {
-      enabled: 'true', pulls: [pr(), pr(2)],
+      enabled: 'true',
+      pulls: [pr(), pr(2)],
       snapshots: { 1: [pr(), pr(), pr(), pr(1, { mergeable_state: state })] }
     })
     assert.equal(result.mutations.length, 1)
@@ -284,7 +290,9 @@ for (const status of [403, 422]) {
 
 test('merge refusal after approval does not advance the next candidate', async (t) => {
   const result = await runCron(t, {
-    enabled: 'true', pulls: [pr(1, { mergeable_state: 'clean' }), pr(2)], mergeStatus: 409
+    enabled: 'true',
+    pulls: [pr(1, { mergeable_state: 'clean' }), pr(2)],
+    mergeStatus: 409
   })
   assert.equal(result.mutations.length, 2)
   assert.equal(result.counts['merged-count'], 0)
@@ -304,7 +312,10 @@ const vetoReview: PullRequestReview = {
 
 test('operator veto overrides approval and disarms already-enabled auto-merge', async (t) => {
   const result = await runCron(t, {
-    enabled: 'true', vetoOperators: 'Operator', reviews: [vetoReview], pulls: [pr(1, { auto_merge: {} })]
+    enabled: 'true',
+    vetoOperators: 'Operator',
+    reviews: [vetoReview],
+    pulls: [pr(1, { auto_merge: {} })]
   })
   assert.equal(result.mutations.length, 1)
   assert.match(String(result.mutations[0]?.body.query), /disablePullRequestAutoMerge/)
@@ -313,7 +324,9 @@ test('operator veto overrides approval and disarms already-enabled auto-merge', 
 
 test('a veto arriving after candidate discovery stops action on a clean PR', async (t) => {
   const result = await runCron(t, {
-    enabled: 'true', vetoOperators: 'operator', reviewReads: [[], [vetoReview]],
+    enabled: 'true',
+    vetoOperators: 'operator',
+    reviewReads: [[], [vetoReview]],
     pulls: [pr(1, { mergeable_state: 'clean' })]
   })
   assert.equal(result.mutations.length, 0)
@@ -321,7 +334,9 @@ test('a veto arriving after candidate discovery stops action on a clean PR', asy
 
 test('a veto submitted on an earlier head still holds after a rebase', async (t) => {
   const result = await runCron(t, {
-    enabled: 'true', vetoOperators: 'operator', reviews: [{ ...vetoReview, commit_id: 'before-rebase' }],
+    enabled: 'true',
+    vetoOperators: 'operator',
+    reviews: [{ ...vetoReview, commit_id: 'before-rebase' }],
     pulls: [pr(1, { mergeable_state: 'clean' })]
   })
   assert.equal(result.mutations.length, 0)
@@ -331,9 +346,11 @@ test('a veto submitted on an earlier head still holds after a rebase', async (t)
 
 test('dismissed, unmarked and unauthorized reviews do not revoke approval', async (t) => {
   const result = await runCron(t, {
-    vetoOperators: 'operator', pulls: [pr(1, { mergeable_state: 'clean' })],
+    vetoOperators: 'operator',
+    pulls: [pr(1, { mergeable_state: 'clean' })],
     reviews: [
-      { ...vetoReview, user: { login: 'outsider' } }, { ...vetoReview, state: 'DISMISSED' },
+      { ...vetoReview, user: { login: 'outsider' } },
+      { ...vetoReview, state: 'DISMISSED' },
       { ...vetoReview, body: 'ordinary review' },
       { ...vetoReview, body: `Looks wrong.\n${vetoReview.body}` }
     ]

@@ -9,17 +9,17 @@ import { isPipRequirementsFile, listChangedFiles, pathExistsInGitRevision, runGi
 const SIMPLE_REQUIREMENT_PATTERN
   = /^([A-Za-z0-9][A-Za-z0-9._-]*)(\s*\[[A-Za-z0-9._,\-\s]+\])?\s*(===|[=~!<>]=|[<>])\s*([^,;\s\\]+)$/
 
-type ComplexReason
-  = | 'line-continuation'
-    | 'editable'
-    | 'include'
-    | 'option'
-    | 'url'
-    | 'path'
-    | 'direct-reference'
-    | 'range'
-    | 'bare-specifier'
-    | 'unparseable'
+type ComplexReason =
+  | 'line-continuation'
+  | 'editable'
+  | 'include'
+  | 'option'
+  | 'url'
+  | 'path'
+  | 'direct-reference'
+  | 'range'
+  | 'bare-specifier'
+  | 'unparseable'
 
 interface IgnoredRequirementLine {
   type: 'ignored'
