@@ -30,7 +30,7 @@
     "toml": "5.0.1"
   },
   "devDependencies": {
-    "@stylistic/eslint-plugin": "6.0.1",
+    "@stylistic/eslint-plugin": "6.1.0",
     "@types/node": "26.6.11",
     "@eslint/js": "10.0.1",
     "esbuild": "0.28.2",
@@ -38,6 +38,6 @@
     "globals": "17.15.0",
     "markdownlint-cli2": "0.24.2",
     "typescript": "6.0.3",
-    "typescript-eslint": "8.74.0"
+    "typescript-eslint": "8.75.0"
   }
 }
