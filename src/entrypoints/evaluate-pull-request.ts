@@ -126,6 +126,7 @@ const reconciled = reconcileUpdates({
 })
 let updateType = reconciled.updateType
 let dependencyKey = buildDependencyKey(reconciled.dependencies)
+const versionsCorrected = reconciled.corrections.length > 0
 const approvalNotes = [
   ...describeCorrections(reconciled.corrections),
   ...describeUnlistedDependencies(reconciled.unlistedDependencies)
@@ -485,7 +486,8 @@ const checkedAt = resolveApprovalCheckedAt({
   existingComment: existingApprovalComment?.comment,
   sha: pullRequest.head.sha,
   dependencyKey,
-  verifiedRebuild
+  verifiedRebuild,
+  versionsCorrected
 })
 const cooldownNoticed = hasUnappliedCooldownNotice(pullRequest.body)
 const rebuildDays = verifiedRebuild ? digestOnlyExtraDays : 0
@@ -496,6 +498,7 @@ const cooldownDays = resolveApprovalCooldownDays({
   sha: pullRequest.head.sha,
   dependencyKey,
   verifiedRebuild,
+  versionsCorrected,
   detectedCooldownDays: (cooldownNoticed ? fallbackCooldownDays : 0) + rebuildDays
 })
 const requiredAgeDays = requiredApprovalAgeDays({ quarantineDays, cooldownDays })

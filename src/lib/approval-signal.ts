@@ -66,6 +66,9 @@ export interface ResolveApprovalCheckedAtOptions {
   sha: string
   dependencyKey?: string | null
   verifiedRebuild?: boolean
+  // This evaluation took a version from the commit's description because the
+  // metadata named a stale one (reconcileUpdates).
+  versionsCorrected?: boolean
   fallbackCheckedAt?: string
 }
 
@@ -140,19 +143,49 @@ export function getApprovalCheckedAt (
   return payload.checkedAt
 }
 
+// The image references at the end of a key, digests included; empty when the
+// key has none. Image names, tags and digests cannot contain the separator.
+function imagePartOfKey (dependencyKey: string): string {
+  const separator = dependencyKey.lastIndexOf('|')
+
+  return separator === -1 ? '' : dependencyKey.slice(separator + 1)
+}
+
+// Whether a recorded key stands for the content the current one names: the
+// same key, or the same image digests. A key with digests was written by a
+// release that starts a new wait whenever they change, so its timestamp belongs
+// to that content even where the versions before them were stale.
+function namesSameContent (recordedKey: string | null | undefined, dependencyKey: string | null): boolean {
+  if (!recordedKey || !dependencyKey) {
+    return false
+  }
+
+  const images = imagePartOfKey(dependencyKey)
+
+  return recordedKey === dependencyKey || (images !== '' && imagePartOfKey(recordedKey) === images)
+}
+
 // Whether an earlier evaluation covered the same update: the same head, or a
 // rebase of an approved pull request that left the dependency versions alone.
+//
+// The same head is not enough once a stale version has been corrected. An
+// earlier release may have evaluated this very head with the stale version,
+// found the key of the release the pull request was opened for, and carried
+// that release's timestamp over. The timestamp then counts only where the
+// recorded key names the content this evaluation sees.
 //
 // A verified rebuild is held to more. Its approval rests on a comparison made
 // at that moment, so its wait counts only from an earlier approval of the same
 // kind: a head that was rejected last week and verifies today starts today.
-function isSameUpdate ({ existingPayload, sha, dependencyKey, verifiedRebuild = false }: {
+function isSameUpdate ({ existingPayload, sha, dependencyKey, verifiedRebuild = false, versionsCorrected = false }: {
   existingPayload?: ApprovalCommentPayload | null
   sha: string
   dependencyKey: string | null
   verifiedRebuild?: boolean
+  versionsCorrected?: boolean
 }): boolean {
   const sameHead = existingPayload?.sha === sha
+    && (!versionsCorrected || namesSameContent(existingPayload.dependencyKey, dependencyKey))
   const sameApprovedVersions = Boolean(dependencyKey)
     && existingPayload?.dependencyKey === dependencyKey
     && existingPayload?.status === 'approved'
@@ -172,11 +205,12 @@ export function resolveApprovalCheckedAt ({
   sha,
   dependencyKey = null,
   verifiedRebuild = false,
+  versionsCorrected = false,
   fallbackCheckedAt = new Date().toISOString()
 }: ResolveApprovalCheckedAtOptions): string {
   const checkedAt = getApprovalCheckedAt(existingPayload, existingComment)
 
-  if (checkedAt && isSameUpdate({ existingPayload, sha, dependencyKey, verifiedRebuild })) {
+  if (checkedAt && isSameUpdate({ existingPayload, sha, dependencyKey, verifiedRebuild, versionsCorrected })) {
     return checkedAt
   }
 
@@ -261,15 +295,17 @@ export function resolveApprovalCooldownDays ({
   sha,
   dependencyKey = null,
   verifiedRebuild = false,
+  versionsCorrected = false,
   detectedCooldownDays
 }: {
   existingPayload?: ApprovalCommentPayload | null
   sha: string
   dependencyKey?: string | null
   verifiedRebuild?: boolean
+  versionsCorrected?: boolean
   detectedCooldownDays: number
 }): number {
-  if (!isSameUpdate({ existingPayload, sha, dependencyKey, verifiedRebuild })) {
+  if (!isSameUpdate({ existingPayload, sha, dependencyKey, verifiedRebuild, versionsCorrected })) {
     return detectedCooldownDays
   }
 

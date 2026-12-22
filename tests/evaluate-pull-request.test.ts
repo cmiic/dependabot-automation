@@ -584,3 +584,70 @@ test('outside docker a moved pull request no longer inherits the wait of the rel
   assert.equal(major.outputs.reason, `unsupported-update-type:${MAJOR}`)
   assert.equal(major.payload.status, 'rejected')
 })
+
+// An approval an earlier release wrote `days` ago for this very head.
+function approvedForThisHead (days: number, dependencyKey: string, packageEcosystem = 'docker'): (head: string) => IssueComment {
+  const earlierHead = approvedBeforeRebase(days, dependencyKey, packageEcosystem)
+
+  return (head) => {
+    const comment = earlierHead()
+
+    return { ...comment, body: comment.body.replaceAll('before-rebase', head) }
+  }
+}
+
+test('a rerun on a head an earlier release approved through a stale key starts the wait again', async (t) => {
+  const npm = {
+    ecosystem: 'npm_and_yarn',
+    files: { base: { 'package-lock.json': packageLock('11.0.9') }, head: { 'package-lock.json': packageLock('11.0.11') } },
+    dependencies: [{ dependencyName: 'minimatch', prevVersion: '11.0.9', newVersion: '11.0.10', updateType: PATCH }],
+    message: [
+      'Bumps [minimatch](https://github.com/isaacs/minimatch) from 11.0.9 to 11.0.11.',
+      '',
+      '---',
+      'updated-dependencies:',
+      '- dependency-name: minimatch',
+      '  dependency-version: 11.0.10',
+      '  dependency-type: direct:development',
+      '...'
+    ].join('\n')
+  }
+
+  // The earlier release saw the key of 11.0.10 on this head and kept its five days.
+  const inherited = await evaluate(t, scenario(), { ...npm, existing: approvedForThisHead(5, 'minimatch:11.0.9:11.0.10', 'npm_and_yarn') })
+
+  assert.equal(inherited.payload.status, 'approved')
+  assert.equal(inherited.payload.dependencyKey, 'minimatch:11.0.9:11.0.11')
+  assert.equal(age(inherited.payload), 0)
+  assert.equal(inherited.outputs['quarantine-passed'], 'false')
+  assert.equal(inherited.outputs.reason, 'waiting-for-quarantine')
+
+  // The corrected key is on record: a later rerun keeps the wait that began then.
+  const rerun = await evaluate(t, scenario(), { ...npm, existing: approvedForThisHead(5, 'minimatch:11.0.9:11.0.11', 'npm_and_yarn') })
+
+  assert.equal(age(rerun.payload), 5)
+  assert.equal(rerun.outputs.reason, 'approved-awaiting-cron')
+})
+
+test('a rerun keeps the wait of an image approval that already names the same digests', async (t) => {
+  const world = scenario()
+  const to = '26.14.0-trixie-slim'
+  const moved = { message: nodeCommit(to), dependencies: OPENED_FOR_METADATA, tags: { from: TAG, to } }
+  const images = `${NODE}:${to}@${world.change.to.digest}`
+
+  // Stale version, current digests: this wait began when the digests arrived.
+  const kept = await evaluate(t, world, { ...moved, existing: approvedForThisHead(5, `library/node:${TAG}:${OPENED_FOR}|${images}`) })
+
+  assert.equal(kept.payload.dependencyKey, `library/node:${TAG}:${to}|${images}`)
+  assert.equal(kept.payload.updateType, MINOR)
+  assert.equal(age(kept.payload), 5)
+  assert.equal(kept.outputs.reason, 'approved-awaiting-cron')
+
+  // Other digests, or none on record, vouch for nothing.
+  const otherDigests = await evaluate(t, world, { ...moved, existing: approvedForThisHead(5, `library/node:${TAG}:${OPENED_FOR}|${NODE}:${OPENED_FOR}@sha256:${'a'.repeat(64)}`) })
+  assert.equal(age(otherDigests.payload), 0)
+
+  const noDigests = await evaluate(t, world, { ...moved, existing: approvedForThisHead(5, `library/node:${TAG}:${OPENED_FOR}`) })
+  assert.equal(age(noDigests.payload), 0)
+  assert.equal(noDigests.outputs.reason, 'waiting-for-quarantine')
+})

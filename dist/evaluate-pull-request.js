@@ -4949,8 +4949,19 @@ function getApprovalCheckedAt(payload, comment) {
   }
   return payload.checkedAt;
 }
-function isSameUpdate({ existingPayload, sha, dependencyKey: dependencyKey2, verifiedRebuild: verifiedRebuild2 = false }) {
-  const sameHead = existingPayload?.sha === sha;
+function imagePartOfKey(dependencyKey2) {
+  const separator = dependencyKey2.lastIndexOf("|");
+  return separator === -1 ? "" : dependencyKey2.slice(separator + 1);
+}
+function namesSameContent(recordedKey, dependencyKey2) {
+  if (!recordedKey || !dependencyKey2) {
+    return false;
+  }
+  const images = imagePartOfKey(dependencyKey2);
+  return recordedKey === dependencyKey2 || images !== "" && imagePartOfKey(recordedKey) === images;
+}
+function isSameUpdate({ existingPayload, sha, dependencyKey: dependencyKey2, verifiedRebuild: verifiedRebuild2 = false, versionsCorrected: versionsCorrected2 = false }) {
+  const sameHead = existingPayload?.sha === sha && (!versionsCorrected2 || namesSameContent(existingPayload.dependencyKey, dependencyKey2));
   const sameApprovedVersions = Boolean(dependencyKey2) && existingPayload?.dependencyKey === dependencyKey2 && existingPayload?.status === "approved";
   if (verifiedRebuild2) {
     return existingPayload?.status === "approved" && existingPayload.dependencyFileStatus === VERIFIED_REBUILD_STATUS && (sameHead || sameApprovedVersions);
@@ -4963,10 +4974,11 @@ function resolveApprovalCheckedAt({
   sha,
   dependencyKey: dependencyKey2 = null,
   verifiedRebuild: verifiedRebuild2 = false,
+  versionsCorrected: versionsCorrected2 = false,
   fallbackCheckedAt = (/* @__PURE__ */ new Date()).toISOString()
 }) {
   const checkedAt2 = getApprovalCheckedAt(existingPayload, existingComment);
-  if (checkedAt2 && isSameUpdate({ existingPayload, sha, dependencyKey: dependencyKey2, verifiedRebuild: verifiedRebuild2 })) {
+  if (checkedAt2 && isSameUpdate({ existingPayload, sha, dependencyKey: dependencyKey2, verifiedRebuild: verifiedRebuild2, versionsCorrected: versionsCorrected2 })) {
     return checkedAt2;
   }
   return fallbackCheckedAt;
@@ -5017,9 +5029,10 @@ function resolveApprovalCooldownDays({
   sha,
   dependencyKey: dependencyKey2 = null,
   verifiedRebuild: verifiedRebuild2 = false,
+  versionsCorrected: versionsCorrected2 = false,
   detectedCooldownDays
 }) {
-  if (!isSameUpdate({ existingPayload, sha, dependencyKey: dependencyKey2, verifiedRebuild: verifiedRebuild2 })) {
+  if (!isSameUpdate({ existingPayload, sha, dependencyKey: dependencyKey2, verifiedRebuild: verifiedRebuild2, versionsCorrected: versionsCorrected2 })) {
     return detectedCooldownDays;
   }
   const recordedDays = getApprovalCooldownDays(existingPayload) ?? 0;
@@ -7569,6 +7582,7 @@ var reconciled = reconcileUpdates({
 });
 var updateType = reconciled.updateType;
 var dependencyKey = buildDependencyKey(reconciled.dependencies);
+var versionsCorrected = reconciled.corrections.length > 0;
 var approvalNotes = [
   ...describeCorrections(reconciled.corrections),
   ...describeUnlistedDependencies(reconciled.unlistedDependencies)
@@ -7869,7 +7883,8 @@ var checkedAt = resolveApprovalCheckedAt({
   existingComment: existingApprovalComment?.comment,
   sha: pullRequest.head.sha,
   dependencyKey,
-  verifiedRebuild
+  verifiedRebuild,
+  versionsCorrected
 });
 var cooldownNoticed = hasUnappliedCooldownNotice(pullRequest.body);
 var rebuildDays = verifiedRebuild ? digestOnlyExtraDays : 0;
@@ -7878,6 +7893,7 @@ var cooldownDays = resolveApprovalCooldownDays({
   sha: pullRequest.head.sha,
   dependencyKey,
   verifiedRebuild,
+  versionsCorrected,
   detectedCooldownDays: (cooldownNoticed ? fallbackCooldownDays : 0) + rebuildDays
 });
 var requiredAgeDays = requiredApprovalAgeDays({ quarantineDays, cooldownDays });
