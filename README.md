@@ -14,6 +14,8 @@ By default the PR action:
 - only acts on `dependabot[bot]` pull requests
 - allows `github_actions`, `npm_and_yarn`, `devcontainers`, `docker`, `docker_compose`, `uv`, and `pip`
 - allows only semver `patch` and `minor` updates
+- judges an update by the release the pull request contains now. Dependabot can move an open pull request to a newer release, on its own schedule, on `@dependabot rebase` or on `@dependabot recreate`, and leave the `updated-dependencies` block of the commit message as it was when the pull request was opened ([dependabot/dependabot-core#16921](https://github.com/dependabot/dependabot-core/issues/16921)); `dependabot/fetch-metadata` then still reports the old version and its update type. Where that block and the description in the same commit message (`Bumps x from a to b.`, or one `Updates` line per dependency) name different versions, the action takes the version from the description, works the update type out from it, keeps the stale type where that is the larger one, and names the correction in the evaluation comment. A stale version whose step cannot be worked out is rejected with reason `unsupported-update-type:unknown`; that includes a version with an epoch, such as `1!2.0.0`. A description that updates dependencies the block does not list, in its `Bumps` line or in an `Updates` line, is rejected with reason `inconsistent-update-metadata`
+- on `docker` and `docker_compose` also reads the step between the tags in the diff, where both are version numbers, and uses the larger update type: a tag bump the commit message calls a `patch` is rejected with reason `unsupported-update-type:version-update:semver-major` when the tags say otherwise
 - requires Dependabot commit verification unless you explicitly opt out
 - rejects pull requests that modify files outside the expected dependency-update surface for the detected ecosystem
 - checks changed `package-lock.json` and `npm-shrinkwrap.json` files for newly introduced dependencies on `npm_and_yarn`
@@ -31,7 +33,7 @@ By default the PR action:
 - by default never auto-merges a `docker` or `docker_compose` update that keeps the tag and changes only the digest: new content under an unchanged tag is what a re-push produces, legitimate or not. Dependabot labels the re-push of a full version tag such as `1.5.4` a semver `patch` update, which the `patch`/`minor` rule would let through, so the image check rejects it with reason `digest-only-update`. With `digest-only-updates` set to `evidence` or `verified-rebuild`, the action compares the old and the new image and reports what it finds, and in `verified-rebuild` mode approves the update when the new image is the old one rebuilt on a newer base image; see [Digest-only image updates](#digest-only-image-updates). An update behind a floating tag such as `latest` gets no update type at all and is rejected before the image check runs, with reason `unsupported-update-type:unknown`, so it is never compared
 - upserts a bot-authored approval comment tied to the current PR head SHA
 - preserves the first evaluation timestamp for the current head SHA, so quarantine is not reset by re-runs of the action
-- carries forward the quarantine timestamp across rebases when the dependency versions are unchanged; for `docker` and `docker_compose` that includes the digests, so new content pushed under the same tag starts a new quarantine
+- carries forward the quarantine timestamp across rebases when the dependency versions are unchanged; for `docker` and `docker_compose` that includes the digests, so new content pushed under the same tag starts a new quarantine. The versions are the ones the pull request contains now, so a pull request Dependabot moved to a newer release starts a new quarantine as well
 - when Dependabot says in the PR body that it could not apply its cooldown because the registry gave no publication date (GHCR, for example), adds `fallback-cooldown-days` before the quarantine for that PR and records the extra days in the approval comment; like the timestamp, they carry forward across rebases that leave the dependency versions unchanged
 
 The cron action:
@@ -308,7 +310,7 @@ Shared inputs:
 - `automerge-enabled`
 - `reason`
 - `package-ecosystem`
-- `update-type`
+- `update-type` (the update type the evaluation used: the one `dependabot/fetch-metadata` reports, raised where the commit message's own description or the image tags in the diff show a larger step)
 - `age-days`
 - `cooldown-days` (days added before the quarantine: for a cooldown Dependabot could not apply, for a digest-only update approved as a verified rebuild, or both; `0` otherwise)
 - `dependency-file-status`
@@ -330,8 +332,9 @@ Shared inputs:
 - Wrapper workflows own triggers and permissions; this repository owns the evaluation and merge behavior.
 - Upgrade `merge` and `cron` together. The cron reads the days the merge action records in the approval comment, for a missed cooldown and for a digest-only update; a cron before `v2.3.0` ignores them and would merge after the quarantine alone.
 - The key that carries a quarantine across a rebase includes image digests since the release that introduced `digest-only-updates`. An image pull request approved by an earlier release starts its quarantine again at its next rebase; a re-run on the same commit keeps it.
+- The key also follows the release a pull request contains now, since the release that checks Dependabot's metadata against the commit message. A pull request whose metadata is stale starts its quarantine again the first time that release evaluates it, on its next rebase or on a re-run for the same commit; one whose metadata agrees with its description keeps its key and its quarantine. An image pull request keeps its quarantine as well where the approval already names the same digests, since that quarantine started when those digests arrived. The cron does not evaluate anything: an approval an earlier release wrote for the current commit stands until the `merge` action runs again, so after upgrading, re-run it on open pull requests that Dependabot has moved to a newer release.
 - The action runtime is shipped as committed ESM bundles under `dist/`; consuming repositories do not need to provide `package.json` or `package-lock.json` for this action to bootstrap.
-- On GitHub.com, pull request comment reads and writes used by this action work with the `pull-requests` permission, so separate `issues:*` scopes are not required for these wrapper workflows.
+- On GitHub.com, pull request comment reads and writes used by this action work with the `pull-requests` permission, so separate `issues:*` scopes are not required for these wrapper workflows. The same permission covers reading the pull request's first commit, which the `merge` action does to check Dependabot's metadata.
 - On GitHub.com, the `merge` wrapper needs `contents: read` to inspect the checked-out PR head and fetch the base SHA for policy checks.
 - On GitHub.com, the `cron` wrapper still needs `contents: write` because the pull request merge endpoint is gated by repository contents write access.
 - Stale PRs are left to Dependabot's own rebase schedule. Worst-case latency on a `behind` PR is one Dependabot rebase cycle plus one cron cycle. Increase cron frequency (or tighten `dependabot.yml` update cadence) if that matters for your repo.

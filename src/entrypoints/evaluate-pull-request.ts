@@ -23,6 +23,14 @@ import { RegistryReader } from '../lib/image-registry.ts'
 import { checkChangedLockfiles } from '../lib/lockfiles.ts'
 import { checkChangedPipRequirements, classifyChangedPipFiles } from '../lib/pip-requirements.ts'
 import { extractActionOwners, findUnexpectedFiles, listChangedFiles } from '../lib/pr-changes.ts'
+import {
+  describeCorrections,
+  describeImageTagUpdate,
+  describeUnlistedDependencies,
+  largestImageTagUpdate,
+  moreSevereUpdateType,
+  reconcileUpdates
+} from '../lib/update-versions.ts'
 import { checkChangedUvLockfiles } from '../lib/uv-lockfiles.ts'
 
 type ApprovalCommentEntry = {
@@ -55,6 +63,10 @@ function writeOutputs (outputs: Record<string, string>): void {
   for (const [name, value] of Object.entries(outputs)) {
     setOutput(name, value)
   }
+}
+
+function isAutoMergeableUpdateType (updateType: string): boolean {
+  return updateType === 'version-update:semver-patch' || updateType === 'version-update:semver-minor'
 }
 
 function hasApprovalPayload (entry: ApprovalCommentEntry): entry is { comment: IssueComment, payload: ApprovalCommentPayload } {
@@ -100,8 +112,25 @@ const digestOnlyMode = parseDigestOnlyMode(process.env.DIGEST_ONLY_UPDATES)
 const digestOnlyExtraDays = parseDigestOnlyExtraDays(process.env.DIGEST_ONLY_EXTRA_DAYS)
 const allowedEcosystems = new Set(parseCsvList(process.env.ALLOWED_ECOSYSTEMS))
 const packageEcosystem = process.env.METADATA_PACKAGE_ECOSYSTEM ?? ''
-const updateType = process.env.METADATA_UPDATE_TYPE ?? ''
-let dependencyKey = buildDependencyKey(process.env.METADATA_UPDATED_DEPENDENCIES_JSON)
+const metadataUpdateType = process.env.METADATA_UPDATE_TYPE ?? ''
+const updatedDependenciesJson = process.env.METADATA_UPDATED_DEPENDENCIES_JSON
+const github = new GitHubClient({ token })
+
+// Dependabot can move a pull request to a newer release and leave the metadata
+// in its commit message behind. What the metadata says is checked against the
+// description in the same message before any rule reads it.
+const reconciled = reconcileUpdates({
+  updatedDependenciesJson,
+  updateType: metadataUpdateType,
+  commitMessage: updatedDependenciesJson ? await github.getFirstCommitMessage(pullRequest.number) : null
+})
+let updateType = reconciled.updateType
+let dependencyKey = buildDependencyKey(reconciled.dependencies)
+const versionsCorrected = reconciled.corrections.length > 0
+const approvalNotes = [
+  ...describeCorrections(reconciled.corrections),
+  ...describeUnlistedDependencies(reconciled.unlistedDependencies)
+]
 
 outputs['package-ecosystem'] = packageEcosystem
 outputs['update-type'] = updateType
@@ -109,6 +138,10 @@ outputs['update-type'] = updateType
 console.log(`Evaluating PR #${pullRequest.number}`)
 console.log(`  Ecosystem: ${packageEcosystem || 'unknown'}`)
 console.log(`  Update type: ${updateType || 'unknown'}`)
+
+for (const correction of reconciled.corrections) {
+  console.log(`  Stale metadata: ${correction.dependencyName} goes from ${correction.prevVersion || 'unknown'} to ${correction.newVersion}; the metadata still reports ${correction.metadataVersion} (${correction.metadataUpdateType || 'no update type'}).`)
+}
 
 let candidate = true
 let reason = 'eligible'
@@ -123,11 +156,16 @@ if (!allowedEcosystems.has(packageEcosystem)) {
   console.log(`  Skipping: ${reason}`)
 }
 
-if (
-  candidate
-  && updateType !== 'version-update:semver-patch'
-  && updateType !== 'version-update:semver-minor'
-) {
+if (candidate && reconciled.unlistedDependencies.length > 0) {
+  candidate = false
+  reason = 'inconsistent-update-metadata'
+  console.log('  The commit message describes updates its metadata does not list:')
+  for (const name of reconciled.unlistedDependencies) {
+    console.log(`    - ${name}`)
+  }
+}
+
+if (candidate && !isAutoMergeableUpdateType(updateType)) {
   candidate = false
   reason = `unsupported-update-type:${updateType || 'unknown'}`
   console.log(`  Skipping: ${reason}`)
@@ -205,10 +243,20 @@ if (candidate && (packageEcosystem === 'docker' || packageEcosystem === 'docker_
 
   // The key Dependabot's metadata gives names the tag only. With the digests
   // added, new content under the same tag is a new update with its own wait.
-  dependencyKey = buildDependencyKey(process.env.METADATA_UPDATED_DEPENDENCIES_JSON, imageDigestKeys(imageResult.changes))
+  dependencyKey = buildDependencyKey(reconciled.dependencies, imageDigestKeys(imageResult.changes))
 
   for (const change of imageResult.changes) {
     console.log(`  ${change.file}:${change.line}: ${formatImageReference(change.from)} -> ${formatImageReference(change.to)}`)
+  }
+
+  // The tags in the diff are what will be built from, whatever the commit
+  // message says about them. They can raise the update type, never lower it.
+  const tagUpdate = largestImageTagUpdate(imageResult.changes)
+
+  if (tagUpdate && moreSevereUpdateType(updateType, tagUpdate.updateType) !== updateType) {
+    console.log(`  Image tags: ${tagUpdate.image} goes from ${tagUpdate.fromTag} to ${tagUpdate.toTag}, a ${tagUpdate.updateType} change; the commit message says ${updateType}.`)
+    updateType = tagUpdate.updateType
+    approvalNotes.push(describeImageTagUpdate(tagUpdate))
   }
 
   if (imageStatus === 'digest-only-update' && digestOnlyMode !== 'manual') {
@@ -278,6 +326,10 @@ if (candidate && (packageEcosystem === 'docker' || packageEcosystem === 'docker_
     for (const image of imageResult.untrustedImages) {
       console.log(`    - ${image}`)
     }
+  } else if (!isAutoMergeableUpdateType(updateType)) {
+    candidate = false
+    reason = `unsupported-update-type:${updateType}`
+    console.log(`  Skipping: ${reason}`)
   } else if (verifiedRebuild) {
     console.log('  Digest-only updates verified as rebuilds; all changed image references are pinned and trusted.')
   } else {
@@ -420,8 +472,8 @@ if (candidate && packageEcosystem === 'pip') {
 }
 
 outputs.candidate = candidate ? 'true' : 'false'
+outputs['update-type'] = updateType
 
-const github = new GitHubClient({ token })
 const existingComments = await github.listIssueComments(pullRequest.number)
 const existingApprovalComment = existingComments
   .filter(comment => comment.user?.login === 'github-actions[bot]')
@@ -434,7 +486,8 @@ const checkedAt = resolveApprovalCheckedAt({
   existingComment: existingApprovalComment?.comment,
   sha: pullRequest.head.sha,
   dependencyKey,
-  verifiedRebuild
+  verifiedRebuild,
+  versionsCorrected
 })
 const cooldownNoticed = hasUnappliedCooldownNotice(pullRequest.body)
 const rebuildDays = verifiedRebuild ? digestOnlyExtraDays : 0
@@ -445,6 +498,7 @@ const cooldownDays = resolveApprovalCooldownDays({
   sha: pullRequest.head.sha,
   dependencyKey,
   verifiedRebuild,
+  versionsCorrected,
   detectedCooldownDays: (cooldownNoticed ? fallbackCooldownDays : 0) + rebuildDays
 })
 const requiredAgeDays = requiredApprovalAgeDays({ quarantineDays, cooldownDays })
@@ -480,6 +534,7 @@ const approvalCommentBody = buildApprovalComment({
   checkedAt,
   cooldownDays,
   rebuildDays,
+  notes: approvalNotes,
   details: approvalDetails
 })
 

@@ -12,7 +12,7 @@ import type { IssueComment } from '../src/lib/github.ts'
 import type { Scenario } from './helpers/registry.ts'
 
 import { buildApprovalComment, parseApprovalComment } from '../src/lib/approval-signal.ts'
-import { ENTRYPOINT, NODE, TAG, TRUSTED, scenario } from './helpers/registry.ts'
+import { DEBIAN, ENTRYPOINT, NODE, TAG, TRUSTED, scenario } from './helpers/registry.ts'
 
 // Runs the evaluator script itself: a throwaway repository holds the digest
 // change, and GitHub and the registry answer through a mocked fetch.
@@ -38,16 +38,32 @@ interface Options {
   // The evaluation comment already on the pull request, written for its head.
   existing?: (head: string) => IssueComment
   registryStatus?: number
+  // The message of the commit Dependabot wrote, as the commits API returns it.
+  message?: string
+  // What dependabot/fetch-metadata reported for that commit.
+  ecosystem?: string
+  updateType?: string
+  dependencies?: Array<Record<string, string>>
+  // The tags on either side of the change, when it is more than a new digest.
+  tags?: { from: string, to: string }
+  // The files on either side, in place of the Dockerfile.
+  files?: { base: Record<string, string>, head: Record<string, string> }
 }
 
 function git (cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 }
 
-function dockerfile (digest: string | null): string {
+function dockerfile (digest: string | null, tag = TAG): string {
   return ['deps', 'prod-deps', 'runtime']
-    .map(stage => `FROM ${NODE}:${TAG}@${digest} AS ${stage}\nWORKDIR /app\n`)
+    .map(stage => `FROM ${NODE}:${tag}@${digest} AS ${stage}\nWORKDIR /app\n`)
     .join('\n')
+}
+
+function writeFiles (repo: string, files: Record<string, string>): void {
+  for (const [name, content] of Object.entries(files)) {
+    writeFileSync(join(repo, name), content)
+  }
 }
 
 // Serves the fake registry over the URLs the real reader requests.
@@ -91,11 +107,11 @@ async function evaluate (t: TestContext, world: Scenario, options: Options = {})
   git(repo, 'init', '-q')
   git(repo, 'config', 'user.name', 'Test')
   git(repo, 'config', 'user.email', 'test@example.com')
-  writeFileSync(join(repo, 'Dockerfile'), dockerfile(world.change.from.digest))
+  writeFiles(repo, options.files?.base ?? { Dockerfile: dockerfile(world.change.from.digest, options.tags?.from) })
   git(repo, 'add', '-A')
   git(repo, 'commit', '-qm', 'base')
   const base = git(repo, 'rev-parse', 'HEAD')
-  writeFileSync(join(repo, 'Dockerfile'), dockerfile(world.change.to.digest))
+  writeFiles(repo, options.files?.head ?? { Dockerfile: dockerfile(world.change.to.digest, options.tags?.to) })
   git(repo, 'add', '-A')
   git(repo, 'commit', '-qm', 'bump')
   const head = git(repo, 'rev-parse', 'HEAD')
@@ -113,11 +129,11 @@ async function evaluate (t: TestContext, world: Scenario, options: Options = {})
     GITHUB_API_URL: 'https://api.github.test',
     QUARANTINE_DAYS: options.quarantineDays ?? '1',
     FALLBACK_COOLDOWN_DAYS: '3',
-    ALLOWED_ECOSYSTEMS: 'docker,docker_compose',
-    METADATA_PACKAGE_ECOSYSTEM: 'docker',
-    METADATA_UPDATE_TYPE: 'version-update:semver-patch',
+    ALLOWED_ECOSYSTEMS: 'docker,docker_compose,npm_and_yarn',
+    METADATA_PACKAGE_ECOSYSTEM: options.ecosystem ?? 'docker',
+    METADATA_UPDATE_TYPE: options.updateType ?? 'version-update:semver-patch',
     METADATA_DEPENDENCY_NAMES: 'library/node',
-    METADATA_UPDATED_DEPENDENCIES_JSON: JSON.stringify([{ dependencyName: 'library/node', prevVersion: '', newVersion: TAG }]),
+    METADATA_UPDATED_DEPENDENCIES_JSON: JSON.stringify(options.dependencies ?? [{ dependencyName: 'library/node', prevVersion: '', newVersion: TAG }]),
     TRUSTED_ACTION_OWNERS: '',
     TRUSTED_IMAGES: (options.trusted ?? TRUSTED).join(','),
     DIGEST_ONLY_UPDATES: options.mode,
@@ -153,6 +169,10 @@ async function evaluate (t: TestContext, world: Scenario, options: Options = {})
       return options.registryStatus && url.hostname !== 'auth.docker.io'
         ? new Response('refused', { status: options.registryStatus })
         : registryResponse(world, url, method)
+    }
+
+    if (method === 'GET' && url.pathname.endsWith('/commits')) {
+      return Response.json(options.message === undefined ? [] : [{ sha: head, commit: { message: options.message } }])
     }
 
     if (method === 'GET') {
@@ -352,4 +372,306 @@ test('verified-rebuild mode needs the base image in trusted-images', async (t) =
 test('an unknown mode or a malformed number of days fails the run before anything is evaluated', async (t) => {
   await assert.rejects(evaluate(t, scenario(), { mode: 'approve' }), /digest-only-updates must be manual, evidence or verified-rebuild/)
   await assert.rejects(evaluate(t, scenario(), { extraDays: 'two' }), /digest-only-extra-days must be a whole number of days/)
+})
+
+// Dependabot moves an open pull request to a newer release and leaves the
+// metadata block of its commit message as it was (dependabot/dependabot-core#16921).
+
+const PATCH = 'version-update:semver-patch'
+const MINOR = 'version-update:semver-minor'
+const MAJOR = 'version-update:semver-major'
+const OPENED_FOR = '26.13.2-trixie-slim'
+
+// The commit of a pull request opened for OPENED_FOR that now bumps to `to`.
+function nodeCommit (to: string): string {
+  return [
+    `build(deps): bump library/node from ${TAG} to ${to}`,
+    '',
+    `Bumps library/node from ${TAG} to ${to}.`,
+    '',
+    '---',
+    'updated-dependencies:',
+    '- dependency-name: library/node',
+    `  dependency-version: ${OPENED_FOR}`,
+    '  dependency-type: direct:production',
+    `  update-type: ${PATCH}`,
+    '...',
+    '',
+    'Signed-off-by: dependabot[bot] <support@github.com>'
+  ].join('\n')
+}
+
+// What dependabot/fetch-metadata reports for that commit, whatever `to` is.
+const OPENED_FOR_METADATA = [{ dependencyName: 'library/node', prevVersion: TAG, newVersion: OPENED_FOR, updateType: PATCH }]
+
+// An approval written `days` ago for an earlier head of the pull request.
+function approvedBeforeRebase (days: number, dependencyKey: string, packageEcosystem = 'docker'): () => IssueComment {
+  const checkedAt = new Date(Date.now() - days * DAY_MS).toISOString()
+
+  return () => ({
+    id: 1,
+    user: { login: 'github-actions[bot]' },
+    created_at: checkedAt,
+    updated_at: checkedAt,
+    body: buildApprovalComment({
+      status: 'approved',
+      sha: 'before-rebase',
+      reason: 'eligible',
+      packageEcosystem,
+      updateType: PATCH,
+      dependencyFileStatus: 'clear',
+      dependencyKey,
+      checkedAt
+    })
+  })
+}
+
+test('a pull request moved to a newer release is evaluated as that release and waits again', async (t) => {
+  const world = scenario()
+  const to = '26.14.0-trixie-slim'
+  const run = await evaluate(t, world, {
+    message: nodeCommit(to),
+    dependencies: OPENED_FOR_METADATA,
+    tags: { from: TAG, to },
+    existing: approvedBeforeRebase(5, `library/node:${TAG}:${OPENED_FOR}|${NODE}:${OPENED_FOR}@sha256:${'a'.repeat(64)}`)
+  })
+
+  assert.equal(run.outputs.candidate, 'true')
+  assert.equal(run.outputs['update-type'], MINOR)
+  assert.equal(run.outputs['dependency-file-status'], 'clear')
+  assert.equal(run.payload.status, 'approved')
+  assert.equal(run.payload.updateType, MINOR)
+  assert.equal(run.payload.dependencyKey, `library/node:${TAG}:${to}|${NODE}:${to}@${world.change.to.digest}`)
+  assert.match(run.comment, /- Update type: `version-update:semver-minor`\n/)
+  assert.match(run.comment, /- Stale Dependabot metadata: `library\/node` goes from `26\.13\.1-trixie-slim` to `26\.14\.0-trixie-slim`; the metadata still reports `26\.13\.2-trixie-slim` as `version-update:semver-patch`/)
+  assert.match(run.logs, /Update type: version-update:semver-minor/)
+  assert.match(run.logs, /Stale metadata: library\/node goes from 26\.13\.1-trixie-slim to 26\.14\.0-trixie-slim/)
+  // The five days belong to the release the pull request was opened for.
+  assert.equal(age(run.payload), 0)
+  assert.equal(run.outputs['quarantine-passed'], 'false')
+  assert.equal(run.outputs.reason, 'waiting-for-quarantine')
+})
+
+test('a patch update moved to a major release is rejected as a major update', async (t) => {
+  const to = '27.0.0-trixie-slim'
+  const run = await evaluate(t, scenario(), { message: nodeCommit(to), dependencies: OPENED_FOR_METADATA, tags: { from: TAG, to } })
+
+  assert.equal(run.outputs.candidate, 'false')
+  assert.equal(run.outputs.reason, `unsupported-update-type:${MAJOR}`)
+  assert.equal(run.outputs['update-type'], MAJOR)
+  assert.equal(run.outputs['dependency-file-status'], 'skipped')
+  assert.equal(run.payload.status, 'rejected')
+  assert.equal(run.payload.updateType, MAJOR)
+  assert.match(run.comment, /- Stale Dependabot metadata: /)
+  assert.deepEqual(run.registryRequests, [])
+})
+
+test('metadata that agrees with the commit message is evaluated as before', async (t) => {
+  const world = scenario()
+  const key = `library/node:${TAG}:${OPENED_FOR}|${NODE}:${OPENED_FOR}@${world.change.to.digest}`
+  const run = await evaluate(t, world, {
+    message: nodeCommit(OPENED_FOR),
+    dependencies: OPENED_FOR_METADATA,
+    tags: { from: TAG, to: OPENED_FOR },
+    existing: approvedBeforeRebase(5, key)
+  })
+
+  assert.equal(run.outputs.candidate, 'true')
+  assert.equal(run.outputs['update-type'], PATCH)
+  assert.equal(run.payload.dependencyKey, key)
+  assert.doesNotMatch(run.comment, /Stale Dependabot metadata|Image tags/)
+  // A rebase that left the release alone keeps its wait.
+  assert.equal(age(run.payload), 5)
+  assert.equal(run.outputs.reason, 'approved-awaiting-cron')
+})
+
+test('the image tags in the diff raise the update type the commit message gives', async (t) => {
+  // Metadata and description agree on a patch update; the Dockerfile says otherwise.
+  const major = await evaluate(t, scenario(), {
+    message: nodeCommit(OPENED_FOR),
+    dependencies: OPENED_FOR_METADATA,
+    tags: { from: TAG, to: '27.0.0-trixie-slim' }
+  })
+
+  assert.equal(major.outputs.candidate, 'false')
+  assert.equal(major.outputs.reason, `unsupported-update-type:${MAJOR}`)
+  assert.equal(major.outputs['update-type'], MAJOR)
+  assert.equal(major.payload.updateType, MAJOR)
+  assert.match(major.comment, /- Image tags: `docker\.io\/library\/node` goes from `26\.13\.1-trixie-slim` to `27\.0\.0-trixie-slim`, a `version-update:semver-major` change/)
+  assert.match(major.logs, /Image tags: docker\.io\/library\/node goes from/)
+
+  const minor = await evaluate(t, scenario(), {
+    message: nodeCommit(OPENED_FOR),
+    dependencies: OPENED_FOR_METADATA,
+    tags: { from: TAG, to: '26.14.0-trixie-slim' }
+  })
+
+  assert.equal(minor.outputs.candidate, 'true')
+  assert.equal(minor.outputs['update-type'], MINOR)
+  assert.match(minor.comment, /- Image tags: /)
+
+  // A rule that fails first keeps its own reason.
+  const untrusted = await evaluate(t, scenario(), {
+    message: nodeCommit(OPENED_FOR),
+    dependencies: OPENED_FOR_METADATA,
+    tags: { from: TAG, to: '27.0.0-trixie-slim' },
+    trusted: [DEBIAN]
+  })
+
+  assert.equal(untrusted.outputs.reason, 'untrusted-image')
+  assert.equal(untrusted.outputs['update-type'], MAJOR)
+})
+
+test('a commit message that describes more updates than its metadata lists is rejected', async (t) => {
+  const run = await evaluate(t, scenario(), {
+    message: `Updates \`library/node\` from ${TAG} to ${OPENED_FOR}\n\nUpdates \`library/python\` from 3.13-slim to 3.15-slim\n`,
+    dependencies: OPENED_FOR_METADATA,
+    tags: { from: TAG, to: OPENED_FOR }
+  })
+
+  assert.equal(run.outputs.candidate, 'false')
+  assert.equal(run.outputs.reason, 'inconsistent-update-metadata')
+  assert.equal(run.payload.status, 'rejected')
+  assert.match(run.comment, /- Inconsistent Dependabot metadata: .*`library\/python`/)
+  assert.match(run.logs, /describes updates its metadata does not list/)
+})
+
+function packageLock (version: string): string {
+  return JSON.stringify({
+    name: 'app',
+    lockfileVersion: 3,
+    packages: { '': { name: 'app' }, 'node_modules/minimatch': { version } }
+  })
+}
+
+test('outside docker a moved pull request no longer inherits the wait of the release it was opened for', async (t) => {
+  const npm = {
+    ecosystem: 'npm_and_yarn',
+    files: { base: { 'package-lock.json': packageLock('11.0.9') }, head: { 'package-lock.json': packageLock('11.0.11') } },
+    // npm writes no update type for this dependency; fetch-metadata works one
+    // out from the previous version and the one the metadata names.
+    dependencies: [{ dependencyName: 'minimatch', prevVersion: '11.0.9', newVersion: '11.0.10', updateType: PATCH }],
+    existing: approvedBeforeRebase(5, 'minimatch:11.0.9:11.0.10', 'npm_and_yarn')
+  }
+  const commit = (to: string): string => [
+    `Bumps [minimatch](https://github.com/isaacs/minimatch) from 11.0.9 to ${to}.`,
+    '',
+    '---',
+    'updated-dependencies:',
+    '- dependency-name: minimatch',
+    '  dependency-version: 11.0.10',
+    '  dependency-type: direct:development',
+    '...'
+  ].join('\n')
+
+  const moved = await evaluate(t, scenario(), { ...npm, message: commit('11.0.11') })
+
+  assert.equal(moved.outputs.candidate, 'true')
+  assert.equal(moved.outputs['update-type'], PATCH)
+  assert.equal(moved.payload.dependencyKey, 'minimatch:11.0.9:11.0.11')
+  assert.match(moved.comment, /- Stale Dependabot metadata: `minimatch` goes from `11\.0\.9` to `11\.0\.11`; the metadata still reports `11\.0\.10` as `version-update:semver-patch`$/m)
+  assert.equal(age(moved.payload), 0)
+  assert.equal(moved.outputs.reason, 'waiting-for-quarantine')
+
+  const rebased = await evaluate(t, scenario(), { ...npm, message: commit('11.0.10') })
+
+  assert.equal(rebased.payload.dependencyKey, 'minimatch:11.0.9:11.0.10')
+  assert.equal(age(rebased.payload), 5)
+  assert.equal(rebased.outputs.reason, 'approved-awaiting-cron')
+
+  const major = await evaluate(t, scenario(), { ...npm, message: commit('12.0.0') })
+
+  assert.equal(major.outputs.reason, `unsupported-update-type:${MAJOR}`)
+  assert.equal(major.payload.status, 'rejected')
+
+  // A description under another name says nothing about minimatch.
+  const other = await evaluate(t, scenario(), { ...npm, message: commit('11.0.11').replace('[minimatch]', '[brace-expansion]') })
+
+  assert.equal(other.outputs.reason, 'inconsistent-update-metadata')
+  assert.equal(other.payload.status, 'rejected')
+  assert.match(other.comment, /- Inconsistent Dependabot metadata: .*`brace-expansion`/)
+  assert.doesNotMatch(other.comment, /Stale Dependabot metadata/)
+})
+
+test('a moved pull request whose versions carry an epoch is not taken for a small update', async (t) => {
+  // Dependabot writes such versions for pip and uv; the rule is the same for
+  // every ecosystem. From 1!2.0.0 to 1!3.0.0 the release goes from 2 to 3.
+  const run = await evaluate(t, scenario(), {
+    ecosystem: 'npm_and_yarn',
+    files: { base: { 'package-lock.json': packageLock('11.0.9') }, head: { 'package-lock.json': packageLock('11.0.11') } },
+    dependencies: [{ dependencyName: 'minimatch', prevVersion: '1!2.0.0', newVersion: '1!2.0.1', updateType: PATCH }],
+    message: 'Bumps [minimatch](https://github.com/isaacs/minimatch) from 1!2.0.0 to 1!3.0.0.\n'
+  })
+
+  assert.equal(run.outputs.candidate, 'false')
+  assert.equal(run.outputs.reason, 'unsupported-update-type:unknown')
+  assert.equal(run.payload.status, 'rejected')
+  assert.match(run.comment, /- Stale Dependabot metadata: `minimatch` goes from `1!2\.0\.0` to `1!3\.0\.0`/)
+})
+
+// An approval an earlier release wrote `days` ago for this very head.
+function approvedForThisHead (days: number, dependencyKey: string, packageEcosystem = 'docker'): (head: string) => IssueComment {
+  const earlierHead = approvedBeforeRebase(days, dependencyKey, packageEcosystem)
+
+  return (head) => {
+    const comment = earlierHead()
+
+    return { ...comment, body: comment.body.replaceAll('before-rebase', head) }
+  }
+}
+
+test('a rerun on a head an earlier release approved through a stale key starts the wait again', async (t) => {
+  const npm = {
+    ecosystem: 'npm_and_yarn',
+    files: { base: { 'package-lock.json': packageLock('11.0.9') }, head: { 'package-lock.json': packageLock('11.0.11') } },
+    dependencies: [{ dependencyName: 'minimatch', prevVersion: '11.0.9', newVersion: '11.0.10', updateType: PATCH }],
+    message: [
+      'Bumps [minimatch](https://github.com/isaacs/minimatch) from 11.0.9 to 11.0.11.',
+      '',
+      '---',
+      'updated-dependencies:',
+      '- dependency-name: minimatch',
+      '  dependency-version: 11.0.10',
+      '  dependency-type: direct:development',
+      '...'
+    ].join('\n')
+  }
+
+  // The earlier release saw the key of 11.0.10 on this head and kept its five days.
+  const inherited = await evaluate(t, scenario(), { ...npm, existing: approvedForThisHead(5, 'minimatch:11.0.9:11.0.10', 'npm_and_yarn') })
+
+  assert.equal(inherited.payload.status, 'approved')
+  assert.equal(inherited.payload.dependencyKey, 'minimatch:11.0.9:11.0.11')
+  assert.equal(age(inherited.payload), 0)
+  assert.equal(inherited.outputs['quarantine-passed'], 'false')
+  assert.equal(inherited.outputs.reason, 'waiting-for-quarantine')
+
+  // The corrected key is on record: a later rerun keeps the wait that began then.
+  const rerun = await evaluate(t, scenario(), { ...npm, existing: approvedForThisHead(5, 'minimatch:11.0.9:11.0.11', 'npm_and_yarn') })
+
+  assert.equal(age(rerun.payload), 5)
+  assert.equal(rerun.outputs.reason, 'approved-awaiting-cron')
+})
+
+test('a rerun keeps the wait of an image approval that already names the same digests', async (t) => {
+  const world = scenario()
+  const to = '26.14.0-trixie-slim'
+  const moved = { message: nodeCommit(to), dependencies: OPENED_FOR_METADATA, tags: { from: TAG, to } }
+  const images = `${NODE}:${to}@${world.change.to.digest}`
+
+  // Stale version, current digests: this wait began when the digests arrived.
+  const kept = await evaluate(t, world, { ...moved, existing: approvedForThisHead(5, `library/node:${TAG}:${OPENED_FOR}|${images}`) })
+
+  assert.equal(kept.payload.dependencyKey, `library/node:${TAG}:${to}|${images}`)
+  assert.equal(kept.payload.updateType, MINOR)
+  assert.equal(age(kept.payload), 5)
+  assert.equal(kept.outputs.reason, 'approved-awaiting-cron')
+
+  // Other digests, or none on record, vouch for nothing.
+  const otherDigests = await evaluate(t, world, { ...moved, existing: approvedForThisHead(5, `library/node:${TAG}:${OPENED_FOR}|${NODE}:${OPENED_FOR}@sha256:${'a'.repeat(64)}`) })
+  assert.equal(age(otherDigests.payload), 0)
+
+  const noDigests = await evaluate(t, world, { ...moved, existing: approvedForThisHead(5, `library/node:${TAG}:${OPENED_FOR}`) })
+  assert.equal(age(noDigests.payload), 0)
+  assert.equal(noDigests.outputs.reason, 'waiting-for-quarantine')
 })

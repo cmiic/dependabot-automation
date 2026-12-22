@@ -21,6 +21,7 @@
     "test:lockfiles": "node --experimental-strip-types --test tests/lockfiles.test.ts",
     "test:pip": "node --experimental-strip-types --test tests/pip-requirements.test.ts",
     "test:pr-changes": "node --experimental-strip-types --test tests/pr-changes.test.ts",
+    "test:update-versions": "node --experimental-strip-types --test tests/update-versions.test.ts",
     "test:uv": "node --experimental-strip-types --test tests/uv-lockfiles.test.ts",
     "lint": "npm run lint:js && npm run lint:md",
     "lint:js": "eslint .",

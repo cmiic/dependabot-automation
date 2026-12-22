@@ -63,3 +63,21 @@ test('review errors preserve the GitHub response for diagnostics', async (t) => 
     return true
   })
 })
+
+test('the first commit of a pull request is the one whose message is read', async (t) => {
+  const paths: string[] = []
+  let commits: unknown[] = [{ sha: 'first', commit: { message: 'Bumps a from 1.0.0 to 1.0.1.' } }]
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    paths.push(url)
+    return Response.json(commits)
+  })
+  const github = new GitHubClient({ token: 'test', repository: 'owner/repo' })
+
+  assert.equal(await github.getFirstCommitMessage(42), 'Bumps a from 1.0.0 to 1.0.1.')
+  assert.deepEqual(paths, ['https://api.github.com/repos/owner/repo/pulls/42/commits?per_page=1'])
+
+  for (const empty of [[], [{}], [{ commit: null }], [{ commit: { message: 7 } }]]) {
+    commits = empty
+    assert.equal(await github.getFirstCommitMessage(42), null)
+  }
+})

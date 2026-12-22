@@ -239,6 +239,17 @@ var GitHubClient = class {
   async getPullRequest(number) {
     return this.request("GET", `/repos/${this.owner}/${this.repo}/pulls/${number}`);
   }
+  // The message of the pull request's first commit: the one Dependabot wrote,
+  // and the one dependabot/fetch-metadata reads its metadata from. Null when
+  // the pull request has no commits to list.
+  async getFirstCommitMessage(number) {
+    const commits = await this.request(
+      "GET",
+      `/repos/${this.owner}/${this.repo}/pulls/${number}/commits?per_page=1`
+    );
+    const message = commits[0]?.commit?.message;
+    return typeof message === "string" ? message : null;
+  }
   async listIssueComments(issueNumber) {
     const items = [];
     for (let page = 1; ; page += 1) {
