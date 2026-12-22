@@ -97,6 +97,16 @@ export function parseUpdatedDependencies (updatedDependenciesJson?: string | nul
   return parsed as DependencyUpdate[]
 }
 
+// A version as it goes into the key. fetch-metadata reports strings; anything
+// else is written out in full, so two different values never share a key.
+function keyPart (value: unknown): string {
+  if (typeof value === 'string') {
+    return value
+  }
+
+  return value === undefined || value === null ? '' : JSON.stringify(value) ?? ''
+}
+
 // Takes the dependencies as fetch-metadata's JSON or already parsed -- the
 // evaluator passes them with stale versions corrected (reconcileUpdates).
 //
@@ -112,7 +122,7 @@ export function buildDependencyKey (updatedDependencies?: DependencyUpdate[] | s
   }
 
   const entries = dependencies
-    .map(dep => `${dep.dependencyName}:${dep.prevVersion ?? ''}:${dep.newVersion ?? ''}`)
+    .map(dep => `${dep.dependencyName}:${keyPart(dep.prevVersion)}:${keyPart(dep.newVersion)}`)
     .sort(compareStrings)
 
   const key = entries.join(',')

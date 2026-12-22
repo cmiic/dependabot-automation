@@ -158,6 +158,18 @@ test('buildDependencyKey produces a stable sorted key', () => {
   assert.equal(buildDependencyKey(json), 'a-pkg:2.0.0:2.1.0,b-pkg:1.0.0:1.0.1')
 })
 
+test('buildDependencyKey writes versions that are not strings out in full', () => {
+  const key = (prevVersion: unknown, newVersion: unknown): string | null => buildDependencyKey(JSON.stringify([{ dependencyName: 'pkg', prevVersion, newVersion }]))
+
+  assert.equal(key('1.0.0', '1.0.1'), 'pkg:1.0.0:1.0.1')
+  assert.equal(key(undefined, null), 'pkg::')
+  assert.equal(key(1, 2), 'pkg:1:2')
+  // Two different values never share a key.
+  assert.equal(key({ a: 1 }, ['1.0.1']), 'pkg:{"a":1}:["1.0.1"]')
+  assert.notEqual(key('1.0.0', { a: 1 }), key('1.0.0', { a: 2 }))
+  assert.equal(buildDependencyKey([{ dependencyName: 'pkg', prevVersion: '1.0.0', newVersion: '1.0.1' }]), 'pkg:1.0.0:1.0.1')
+})
+
 test('buildDependencyKey returns null for invalid input', () => {
   assert.equal(buildDependencyKey(null), null)
   assert.equal(buildDependencyKey(''), null)

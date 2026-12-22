@@ -4924,12 +4924,18 @@ function parseUpdatedDependencies(updatedDependenciesJson2) {
   }
   return parsed;
 }
+function keyPart(value) {
+  if (typeof value === "string") {
+    return value;
+  }
+  return value === void 0 || value === null ? "" : JSON.stringify(value) ?? "";
+}
 function buildDependencyKey(updatedDependencies, imageKeys = []) {
   const dependencies = Array.isArray(updatedDependencies) ? updatedDependencies : parseUpdatedDependencies(updatedDependencies);
   if (!dependencies || dependencies.length === 0) {
     return null;
   }
-  const entries = dependencies.map((dep) => `${dep.dependencyName}:${dep.prevVersion ?? ""}:${dep.newVersion ?? ""}`).sort(compareStrings);
+  const entries = dependencies.map((dep) => `${dep.dependencyName}:${keyPart(dep.prevVersion)}:${keyPart(dep.newVersion)}`).sort(compareStrings);
   const key = entries.join(",");
   return imageKeys.length > 0 ? `${key}|${imageKeys.join(",")}` : key;
 }
