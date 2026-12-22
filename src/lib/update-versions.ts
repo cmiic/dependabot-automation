@@ -22,11 +22,13 @@ const SEVERITY = [PATCH, MINOR, MAJOR]
 
 // The one line a single-dependency update carries, with fetch-metadata's own
 // pattern: versions only, so a digest update (`abc1234` in backticks) is not read.
-const BUMP_LINE = /^Bumps .* from (?<from>v?\d[^ ]*) to (?<to>v?\d[^ ]*)\.(?: This release includes the previously tagged commit\.)?$/m
+const BUMP_LINE = /^Bumps (?<subject>.*) from (?<from>v?\d[^ ]*) to (?<to>v?\d[^ ]*)\.(?: This release includes the previously tagged commit\.)?$/m
 // One line per dependency in a grouped update, and once per directory.
 const UPDATES_LINE = /^Updates `(?<name>\S+)` (?:from (?<from>\S+) )?to (?<to>\S+)$/gm
-// A number, then the end, a dot or a separator: `8f58fd6` is not version 8.
-const VERSION = /^v?(?<major>\d+)(?![\da-z])(?:\.(?<minor>\d+))?/i
+// A number, then the end, a dot or one of the separators a tag or a
+// pre-release uses. `8f58fd6` is not version 8, and the 1 of `1!2.0.0` is an
+// epoch (PEP 440), not the version, so neither is read.
+const VERSION = /^v?(?<major>\d+)(?=$|[.+_-])(?:\.(?<minor>\d+))?/i
 const FULL_SHA = /^[0-9a-f]{40}/i
 
 export interface DescribedUpdate {
@@ -34,9 +36,13 @@ export interface DescribedUpdate {
   newVersion: string
 }
 
+export interface DescribedBump extends DescribedUpdate {
+  dependencyName: string
+}
+
 export interface DescribedUpdates {
   // The `Bumps x from a to b.` line of a single-dependency update.
-  bump: DescribedUpdate | null
+  bump: DescribedBump | null
   // The `Updates` lines of a grouped update, by dependency name, in order.
   updates: Map<string, DescribedUpdate[]>
 }
@@ -95,6 +101,13 @@ export function calculateUpdateType (from: string, to: string): string {
   return sameNumber(before.minor, after.minor) ? PATCH : MINOR
 }
 
+// The line names the dependency plainly or as a link: `x` or `[x](url)`.
+function bumpedDependencyName (subject: string): string {
+  const end = subject.startsWith('[') ? subject.indexOf('](') : -1
+
+  return end === -1 ? subject : subject.slice(1, end)
+}
+
 export function parseDescribedUpdates (commitMessage: string): DescribedUpdates {
   const bump = BUMP_LINE.exec(commitMessage)?.groups
   const updates = new Map<string, DescribedUpdate[]>()
@@ -108,7 +121,7 @@ export function parseDescribedUpdates (commitMessage: string): DescribedUpdates 
   }
 
   return {
-    bump: bump ? { prevVersion: bump.from, newVersion: bump.to } : null,
+    bump: bump ? { dependencyName: bumpedDependencyName(bump.subject), prevVersion: bump.from, newVersion: bump.to } : null,
     updates
   }
 }
@@ -127,11 +140,13 @@ function isComparable (describedVersion: string, metadataVersion: string): boole
     && !FULL_SHA.test(metadataVersion)
 }
 
-// Pairs each dependency in the metadata with its line in the description, the
-// way fetch-metadata does: by name, and by position where a name repeats.
+// Pairs each dependency in the metadata with its line in the description: by
+// name, and by position where a name repeats. fetch-metadata gives the one
+// `Bumps` line to the first dependency whatever the line names; here it counts
+// only for the dependency it names.
 function pairWithDescription (dependencies: DependencyUpdate[], described: DescribedUpdates): Array<DescribedUpdate | undefined> {
   if (described.updates.size === 0) {
-    return dependencies.length === 1 && described.bump ? [described.bump] : []
+    return dependencies.length === 1 && described.bump?.dependencyName === dependencies[0].dependencyName ? [described.bump] : []
   }
 
   const seen = new Map<string, number>()
@@ -149,6 +164,11 @@ function findUnlistedDependencies (dependencies: DependencyUpdate[], described: 
 
   for (const { dependencyName } of dependencies) {
     listed.set(dependencyName, (listed.get(dependencyName) ?? 0) + 1)
+  }
+
+  // Without `Updates` lines the `Bumps` line is the whole description.
+  if (described.updates.size === 0) {
+    return described.bump && !listed.has(described.bump.dependencyName) ? [described.bump.dependencyName] : []
   }
 
   return [...described.updates]

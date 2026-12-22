@@ -583,6 +583,30 @@ test('outside docker a moved pull request no longer inherits the wait of the rel
 
   assert.equal(major.outputs.reason, `unsupported-update-type:${MAJOR}`)
   assert.equal(major.payload.status, 'rejected')
+
+  // A description under another name says nothing about minimatch.
+  const other = await evaluate(t, scenario(), { ...npm, message: commit('11.0.11').replace('[minimatch]', '[brace-expansion]') })
+
+  assert.equal(other.outputs.reason, 'inconsistent-update-metadata')
+  assert.equal(other.payload.status, 'rejected')
+  assert.match(other.comment, /- Inconsistent Dependabot metadata: .*`brace-expansion`/)
+  assert.doesNotMatch(other.comment, /Stale Dependabot metadata/)
+})
+
+test('a moved pull request whose versions carry an epoch is not taken for a small update', async (t) => {
+  // Dependabot writes such versions for pip and uv; the rule is the same for
+  // every ecosystem. From 1!2.0.0 to 1!3.0.0 the release goes from 2 to 3.
+  const run = await evaluate(t, scenario(), {
+    ecosystem: 'npm_and_yarn',
+    files: { base: { 'package-lock.json': packageLock('11.0.9') }, head: { 'package-lock.json': packageLock('11.0.11') } },
+    dependencies: [{ dependencyName: 'minimatch', prevVersion: '1!2.0.0', newVersion: '1!2.0.1', updateType: PATCH }],
+    message: 'Bumps [minimatch](https://github.com/isaacs/minimatch) from 1!2.0.0 to 1!3.0.0.\n'
+  })
+
+  assert.equal(run.outputs.candidate, 'false')
+  assert.equal(run.outputs.reason, 'unsupported-update-type:unknown')
+  assert.equal(run.payload.status, 'rejected')
+  assert.match(run.comment, /- Stale Dependabot metadata: `minimatch` goes from `1!2\.0\.0` to `1!3\.0\.0`/)
 })
 
 // An approval an earlier release wrote `days` ago for this very head.

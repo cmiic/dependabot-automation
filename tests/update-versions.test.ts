@@ -99,6 +99,12 @@ test('calculateUpdateType makes no claim about what is not a version', () => {
   // Abbreviated commit SHAs that happen to start with a digit.
   assert.equal(calculateUpdateType('8f58fd6', '0115267'), '')
   assert.equal(calculateUpdateType('3d3c42e', '8fccf15'), '')
+  // The number before `!` is an epoch (PEP 440) and the one before `:` a
+  // Debian epoch: the version behind it is not read, so neither is the step.
+  assert.equal(calculateUpdateType('1!2.0.0', '1!3.0.0'), '')
+  assert.equal(calculateUpdateType('1!2.0.0', '2!1.0.0'), '')
+  assert.equal(calculateUpdateType('2.0.0', '1!1.0.0'), '')
+  assert.equal(calculateUpdateType('1:2.3-1', '1:3.0-1'), '')
 })
 
 test('moreSevereUpdateType ranks an unknown type below every known one', () => {
@@ -113,7 +119,7 @@ test('moreSevereUpdateType ranks an unknown type below every known one', () => {
 
 test('parseDescribedUpdates reads the description of a single and of a grouped update', () => {
   const single = parseDescribedUpdates(RETARGETED_SINGLE)
-  assert.deepEqual(single.bump, { prevVersion: '0.13.13', newVersion: '0.14.0' })
+  assert.deepEqual(single.bump, { dependencyName: 'astral-sh/uv', prevVersion: '0.13.13', newVersion: '0.14.0' })
   assert.equal(single.updates.size, 0)
 
   const group = parseDescribedUpdates(RETARGETED_GROUP)
@@ -124,7 +130,10 @@ test('parseDescribedUpdates reads the description of a single and of a grouped u
   ])
 
   const tagged = parseDescribedUpdates('Bumps [actions/checkout](https://github.com/actions/checkout) from 6.0.2 to 7.0.1. This release includes the previously tagged commit.\n')
-  assert.deepEqual(tagged.bump, { prevVersion: '6.0.2', newVersion: '7.0.1' })
+  assert.deepEqual(tagged.bump, { dependencyName: 'actions/checkout', prevVersion: '6.0.2', newVersion: '7.0.1' })
+
+  // The line names the dependency as a link or plainly.
+  assert.deepEqual(parseDescribedUpdates('Bumps python from 3.13-slim to 3.15-slim.\n').bump, { dependencyName: 'python', prevVersion: '3.13-slim', newVersion: '3.15-slim' })
 
   // A newly added dependency has no previous version.
   assert.deepEqual([...parseDescribedUpdates('Updates `left-pad` to 1.3.0\n').updates], [['left-pad', [{ prevVersion: '', newVersion: '1.3.0' }]]])
@@ -316,6 +325,46 @@ test('a stale version whose step cannot be worked out leaves the update type unk
 
   assert.equal(result.updateType, '')
   assert.equal(result.corrections[0].updateType, '')
+})
+
+test('a version with an epoch moved to a newer release leaves the update type unknown', () => {
+  const result = reconcileUpdates({
+    updatedDependenciesJson: metadata(['pytz-epoch', '1!2.0.0', '1!2.0.1', PATCH]),
+    updateType: PATCH,
+    commitMessage: ['build(deps): bump pytz-epoch from 1!2.0.0 to 1!3.0.0', '', 'Bumps pytz-epoch from 1!2.0.0 to 1!3.0.0.', '', trailer(['pytz-epoch', '1!2.0.1', PATCH])].join('\n')
+  })
+
+  assert.equal(result.updateType, '')
+  assert.equal(result.corrections[0].newVersion, '1!3.0.0')
+  assert.equal(buildDependencyKey(result.dependencies), 'pytz-epoch:1!2.0.0:1!3.0.0')
+})
+
+test('a Bumps line that names another dependency corrects nothing and is reported', () => {
+  const json = metadata(['left-pad', '1.0.0', '1.0.0', PATCH])
+  const other = reconcileUpdates({
+    updatedDependenciesJson: json,
+    updateType: PATCH,
+    commitMessage: 'Bumps [right-pad](https://github.com/example/right-pad) from 1.0.0 to 2.0.0.\n'
+  })
+
+  assert.deepEqual(other.corrections, [])
+  assert.deepEqual(other.unlistedDependencies, ['right-pad'])
+  assert.equal(other.updateType, PATCH)
+  assert.equal(buildDependencyKey(other.dependencies), buildDependencyKey(json))
+
+  // The same line under its own name is a correction, in either form.
+  for (const subject of ['left-pad', '[left-pad](https://github.com/example/left-pad)']) {
+    const own = reconcileUpdates({ updatedDependenciesJson: json, updateType: PATCH, commitMessage: `Bumps ${subject} from 1.0.0 to 2.0.0.\n` })
+
+    assert.deepEqual(own.unlistedDependencies, [])
+    assert.equal(own.updateType, MAJOR)
+  }
+
+  // With several metadata entries the line is not used, but it still has to
+  // name one of them.
+  const several = metadata(['left-pad', '1.0.0', '1.0.1', PATCH], ['left-pad', '1.0.0', '1.0.1', PATCH])
+  assert.deepEqual(reconcileUpdates({ updatedDependenciesJson: several, updateType: PATCH, commitMessage: 'Bumps left-pad from 1.0.0 to 1.0.1.\n' }).unlistedDependencies, [])
+  assert.deepEqual(reconcileUpdates({ updatedDependenciesJson: several, updateType: PATCH, commitMessage: 'Bumps right-pad from 1.0.0 to 1.0.1.\n' }).unlistedDependencies, ['right-pad'])
 })
 
 test('a description of more updates than the metadata lists is reported', () => {

@@ -7310,9 +7310,9 @@ var PATCH = "version-update:semver-patch";
 var MINOR = "version-update:semver-minor";
 var MAJOR = "version-update:semver-major";
 var SEVERITY = [PATCH, MINOR, MAJOR];
-var BUMP_LINE = /^Bumps .* from (?<from>v?\d[^ ]*) to (?<to>v?\d[^ ]*)\.(?: This release includes the previously tagged commit\.)?$/m;
+var BUMP_LINE = /^Bumps (?<subject>.*) from (?<from>v?\d[^ ]*) to (?<to>v?\d[^ ]*)\.(?: This release includes the previously tagged commit\.)?$/m;
 var UPDATES_LINE = /^Updates `(?<name>\S+)` (?:from (?<from>\S+) )?to (?<to>\S+)$/gm;
-var VERSION = /^v?(?<major>\d+)(?![\da-z])(?:\.(?<minor>\d+))?/i;
+var VERSION = /^v?(?<major>\d+)(?=$|[.+_-])(?:\.(?<minor>\d+))?/i;
 var FULL_SHA = /^[0-9a-f]{40}/i;
 function severity(updateType2) {
   return SEVERITY.indexOf(updateType2);
@@ -7335,6 +7335,10 @@ function calculateUpdateType(from, to) {
   }
   return sameNumber(before.minor, after.minor) ? PATCH : MINOR;
 }
+function bumpedDependencyName(subject) {
+  const end = subject.startsWith("[") ? subject.indexOf("](") : -1;
+  return end === -1 ? subject : subject.slice(1, end);
+}
 function parseDescribedUpdates(commitMessage) {
   const bump = BUMP_LINE.exec(commitMessage)?.groups;
   const updates = /* @__PURE__ */ new Map();
@@ -7345,7 +7349,7 @@ function parseDescribedUpdates(commitMessage) {
     updates.set(name, described);
   }
   return {
-    bump: bump ? { prevVersion: bump.from, newVersion: bump.to } : null,
+    bump: bump ? { dependencyName: bumpedDependencyName(bump.subject), prevVersion: bump.from, newVersion: bump.to } : null,
     updates
   };
 }
@@ -7357,7 +7361,7 @@ function isComparable(describedVersion, metadataVersion) {
 }
 function pairWithDescription(dependencies, described) {
   if (described.updates.size === 0) {
-    return dependencies.length === 1 && described.bump ? [described.bump] : [];
+    return dependencies.length === 1 && described.bump?.dependencyName === dependencies[0].dependencyName ? [described.bump] : [];
   }
   const seen = /* @__PURE__ */ new Map();
   return dependencies.map(({ dependencyName }) => {
@@ -7370,6 +7374,9 @@ function findUnlistedDependencies(dependencies, described) {
   const listed2 = /* @__PURE__ */ new Map();
   for (const { dependencyName } of dependencies) {
     listed2.set(dependencyName, (listed2.get(dependencyName) ?? 0) + 1);
+  }
+  if (described.updates.size === 0) {
+    return described.bump && !listed2.has(described.bump.dependencyName) ? [described.bump.dependencyName] : [];
   }
   return [...described.updates].filter(([name, updates]) => updates.length > (listed2.get(name) ?? 0)).map(([name]) => name);
 }
