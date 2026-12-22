@@ -55,7 +55,7 @@ outputs:
     description: Dependabot package ecosystem from dependabot/fetch-metadata.
     value: ${{ steps.result.outputs.package-ecosystem }}
   update-type:
-    description: Dependabot update type from dependabot/fetch-metadata.
+    description: Update type the evaluation used. The one dependabot/fetch-metadata reports, raised where the description in the commit message or the image tags in the diff show a larger step.
     value: ${{ steps.result.outputs.update-type }}
   age-days:
     description: Integer approval age in days for the current head SHA.

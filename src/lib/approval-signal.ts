@@ -18,10 +18,11 @@ interface TrustedCommentMetadata {
   created_at: string
 }
 
-interface DependencyUpdate {
+export interface DependencyUpdate {
   dependencyName: string
   prevVersion?: unknown
   newVersion?: unknown
+  updateType?: unknown
 }
 
 export interface ApprovalCommentPayload {
@@ -53,6 +54,8 @@ export interface BuildApprovalCommentOptions {
   cooldownDays?: number
   // The part of cooldownDays added for a digest-only update, for the comment.
   rebuildDays?: number
+  // List items appended to the summary, each a complete `- ...` line.
+  notes?: string[]
   // Markdown appended below the summary.
   details?: string[]
 }
@@ -70,11 +73,9 @@ function isDependencyUpdate (value: unknown): value is DependencyUpdate {
   return typeof value === 'object' && value !== null && typeof (value as DependencyUpdate).dependencyName === 'string'
 }
 
-// `imageKeys` are the image references a docker update now points at, digest
-// included (imageDigestKeys). Dependabot's metadata names only the tag, so
-// without them new content pushed under the same tag would count as the same
-// update and inherit its quarantine.
-export function buildDependencyKey (updatedDependenciesJson?: string | null, imageKeys: string[] = []): string | null {
+// The `updated-dependencies-json` output of dependabot/fetch-metadata. Null for
+// anything that is not a non-empty list of dependencies.
+export function parseUpdatedDependencies (updatedDependenciesJson?: string | null): DependencyUpdate[] | null {
   if (!updatedDependenciesJson) {
     return null
   }
@@ -90,7 +91,24 @@ export function buildDependencyKey (updatedDependenciesJson?: string | null, ima
     return null
   }
 
-  const entries = parsed
+  return parsed as DependencyUpdate[]
+}
+
+// Takes the dependencies as fetch-metadata's JSON or already parsed -- the
+// evaluator passes them with stale versions corrected (reconcileUpdates).
+//
+// `imageKeys` are the image references a docker update now points at, digest
+// included (imageDigestKeys). Dependabot's metadata names only the tag, so
+// without them new content pushed under the same tag would count as the same
+// update and inherit its quarantine.
+export function buildDependencyKey (updatedDependencies?: DependencyUpdate[] | string | null, imageKeys: string[] = []): string | null {
+  const dependencies = Array.isArray(updatedDependencies) ? updatedDependencies : parseUpdatedDependencies(updatedDependencies)
+
+  if (!dependencies || dependencies.length === 0) {
+    return null
+  }
+
+  const entries = dependencies
     .map(dep => `${dep.dependencyName}:${dep.prevVersion ?? ''}:${dep.newVersion ?? ''}`)
     .sort(compareStrings)
 
@@ -275,6 +293,7 @@ export function buildApprovalComment ({
   checkedAt = new Date().toISOString(),
   cooldownDays = 0,
   rebuildDays = 0,
+  notes = [],
   details = []
 }: BuildApprovalCommentOptions): string {
   const resolvedDependencyFileStatus = dependencyFileStatus || lockfileStatus || 'skipped'
@@ -313,6 +332,7 @@ export function buildApprovalComment ({
     `- Checked at: \`${checkedAt}\``,
     ...(missedCooldownDays > 0 ? [`- Cooldown: not applied by Dependabot, \`${missedCooldownDays}\` day(s) added before the quarantine`] : []),
     ...(digestOnlyDays > 0 ? [`- Digest-only update: \`${digestOnlyDays}\` day(s) added before the quarantine`] : []),
+    ...notes,
     ...(details.length > 0 ? ['', ...details] : [])
   ].join('\n')
 }

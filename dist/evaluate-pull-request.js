@@ -4909,20 +4909,27 @@ var VERIFIED_REBUILD_STATUS = "verified-rebuild";
 function isDependencyUpdate(value) {
   return typeof value === "object" && value !== null && typeof value.dependencyName === "string";
 }
-function buildDependencyKey(updatedDependenciesJson, imageKeys = []) {
-  if (!updatedDependenciesJson) {
+function parseUpdatedDependencies(updatedDependenciesJson2) {
+  if (!updatedDependenciesJson2) {
     return null;
   }
   let parsed;
   try {
-    parsed = JSON.parse(updatedDependenciesJson);
+    parsed = JSON.parse(updatedDependenciesJson2);
   } catch {
     return null;
   }
   if (!Array.isArray(parsed) || parsed.length === 0 || parsed.some((entry) => !isDependencyUpdate(entry))) {
     return null;
   }
-  const entries = parsed.map((dep) => `${dep.dependencyName}:${dep.prevVersion ?? ""}:${dep.newVersion ?? ""}`).sort(compareStrings);
+  return parsed;
+}
+function buildDependencyKey(updatedDependencies, imageKeys = []) {
+  const dependencies = Array.isArray(updatedDependencies) ? updatedDependencies : parseUpdatedDependencies(updatedDependencies);
+  if (!dependencies || dependencies.length === 0) {
+    return null;
+  }
+  const entries = dependencies.map((dep) => `${dep.dependencyName}:${dep.prevVersion ?? ""}:${dep.newVersion ?? ""}`).sort(compareStrings);
   const key = entries.join(",");
   return imageKeys.length > 0 ? `${key}|${imageKeys.join(",")}` : key;
 }
@@ -5031,6 +5038,7 @@ function buildApprovalComment({
   checkedAt: checkedAt2 = (/* @__PURE__ */ new Date()).toISOString(),
   cooldownDays: cooldownDays2 = 0,
   rebuildDays: rebuildDays2 = 0,
+  notes = [],
   details = []
 }) {
   const resolvedDependencyFileStatus = dependencyFileStatus || lockfileStatus || "skipped";
@@ -5067,6 +5075,7 @@ function buildApprovalComment({
     `- Checked at: \`${checkedAt2}\``,
     ...missedCooldownDays > 0 ? [`- Cooldown: not applied by Dependabot, \`${missedCooldownDays}\` day(s) added before the quarantine`] : [],
     ...digestOnlyDays > 0 ? [`- Digest-only update: \`${digestOnlyDays}\` day(s) added before the quarantine`] : [],
+    ...notes,
     ...details.length > 0 ? ["", ...details] : []
   ].join("\n");
 }
@@ -5611,6 +5620,17 @@ var GitHubClient = class {
   }
   async getPullRequest(number) {
     return this.request("GET", `/repos/${this.owner}/${this.repo}/pulls/${number}`);
+  }
+  // The message of the pull request's first commit: the one Dependabot wrote,
+  // and the one dependabot/fetch-metadata reads its metadata from. Null when
+  // the pull request has no commits to list.
+  async getFirstCommitMessage(number) {
+    const commits = await this.request(
+      "GET",
+      `/repos/${this.owner}/${this.repo}/pulls/${number}/commits?per_page=1`
+    );
+    const message = commits[0]?.commit?.message;
+    return typeof message === "string" ? message : null;
   }
   async listIssueComments(issueNumber) {
     const items = [];
@@ -7266,6 +7286,147 @@ function checkChangedPipRequirements({ baseSha, headSha, changedFiles: changedFi
   };
 }
 
+// src/lib/update-versions.ts
+var PATCH = "version-update:semver-patch";
+var MINOR = "version-update:semver-minor";
+var MAJOR = "version-update:semver-major";
+var SEVERITY = [PATCH, MINOR, MAJOR];
+var BUMP_LINE = /^Bumps .* from (?<from>v?\d[^ ]*) to (?<to>v?\d[^ ]*)\.(?: This release includes the previously tagged commit\.)?$/m;
+var UPDATES_LINE = /^Updates `(?<name>\S+)` (?:from (?<from>\S+) )?to (?<to>\S+)$/gm;
+var VERSION = /^v?(?<major>\d+)(?![\da-z])(?:\.(?<minor>\d+))?/i;
+var FULL_SHA = /^[0-9a-f]{40}/i;
+function severity(updateType2) {
+  return SEVERITY.indexOf(updateType2);
+}
+function moreSevereUpdateType(left, right) {
+  return severity(right) > severity(left) ? right : left;
+}
+function sameNumber(left, right) {
+  const strip = (value) => value?.replace(/^0+(?=\d)/, "");
+  return strip(left) === strip(right);
+}
+function calculateUpdateType(from, to) {
+  const before = VERSION.exec(from)?.groups;
+  const after = VERSION.exec(to)?.groups;
+  if (!before || !after || from === to) {
+    return "";
+  }
+  if (!sameNumber(before.major, after.major)) {
+    return MAJOR;
+  }
+  return sameNumber(before.minor, after.minor) ? PATCH : MINOR;
+}
+function parseDescribedUpdates(commitMessage) {
+  const bump = BUMP_LINE.exec(commitMessage)?.groups;
+  const updates = /* @__PURE__ */ new Map();
+  for (const match of commitMessage.matchAll(UPDATES_LINE)) {
+    const { name, from, to } = match.groups;
+    const described = updates.get(name) ?? [];
+    described.push({ prevVersion: from ?? "", newVersion: to });
+    updates.set(name, described);
+  }
+  return {
+    bump: bump ? { prevVersion: bump.from, newVersion: bump.to } : null,
+    updates
+  };
+}
+function asString2(value) {
+  return typeof value === "string" ? value : "";
+}
+function isComparable(describedVersion, metadataVersion) {
+  return describedVersion !== "" && metadataVersion !== "" && !describedVersion.includes("`") && !FULL_SHA.test(metadataVersion);
+}
+function pairWithDescription(dependencies, described) {
+  if (described.updates.size === 0) {
+    return dependencies.length === 1 && described.bump ? [described.bump] : [];
+  }
+  const seen = /* @__PURE__ */ new Map();
+  return dependencies.map(({ dependencyName }) => {
+    const position = seen.get(dependencyName) ?? 0;
+    seen.set(dependencyName, position + 1);
+    return described.updates.get(dependencyName)?.[position];
+  });
+}
+function findUnlistedDependencies(dependencies, described) {
+  const listed2 = /* @__PURE__ */ new Map();
+  for (const { dependencyName } of dependencies) {
+    listed2.set(dependencyName, (listed2.get(dependencyName) ?? 0) + 1);
+  }
+  return [...described.updates].filter(([name, updates]) => updates.length > (listed2.get(name) ?? 0)).map(([name]) => name);
+}
+function reconcileUpdates({ updatedDependenciesJson: updatedDependenciesJson2, updateType: updateType2, commitMessage }) {
+  const dependencies = parseUpdatedDependencies(updatedDependenciesJson2);
+  if (!dependencies || commitMessage === null) {
+    return { dependencies, updateType: updateType2, corrections: [], unlistedDependencies: [] };
+  }
+  const described = parseDescribedUpdates(commitMessage);
+  const pairs = pairWithDescription(dependencies, described);
+  const corrections = /* @__PURE__ */ new Map();
+  for (const [index, dependency] of dependencies.entries()) {
+    const description = pairs[index];
+    const metadataVersion = asString2(dependency.newVersion);
+    if (!description || !isComparable(description.newVersion, metadataVersion) || description.newVersion === metadataVersion) {
+      continue;
+    }
+    const prevVersion = description.prevVersion || asString2(dependency.prevVersion);
+    const metadataUpdateType2 = asString2(dependency.updateType);
+    const describedUpdateType = calculateUpdateType(prevVersion, description.newVersion);
+    corrections.set(index, {
+      dependencyName: dependency.dependencyName,
+      prevVersion,
+      newVersion: description.newVersion,
+      metadataVersion,
+      metadataUpdateType: metadataUpdateType2,
+      // The stale type still counts where it is the larger one: it can raise
+      // the result, never lower it.
+      updateType: describedUpdateType === "" ? "" : moreSevereUpdateType(describedUpdateType, metadataUpdateType2)
+    });
+  }
+  const unlistedDependencies = findUnlistedDependencies(dependencies, described);
+  if (corrections.size === 0) {
+    return { dependencies, updateType: updateType2, corrections: [], unlistedDependencies };
+  }
+  const correctionList = [...corrections.values()];
+  const corrected = dependencies.map((dependency, index) => {
+    const correction = corrections.get(index);
+    return correction ? { ...dependency, prevVersion: correction.prevVersion, newVersion: correction.newVersion, updateType: correction.updateType } : dependency;
+  });
+  const effectiveUpdateType = correctionList.some((correction) => correction.updateType === "") ? "" : corrected.reduce((highest, dependency) => moreSevereUpdateType(highest, asString2(dependency.updateType)), updateType2);
+  return { dependencies: corrected, updateType: effectiveUpdateType, corrections: correctionList, unlistedDependencies };
+}
+function largestImageTagUpdate(changes) {
+  let largest = null;
+  for (const { from, to } of changes) {
+    if (from.tag === null || to.tag === null) {
+      continue;
+    }
+    const updateType2 = calculateUpdateType(from.tag, to.tag);
+    if (updateType2 !== "" && (largest === null || severity(updateType2) > severity(largest.updateType))) {
+      largest = { image: normalizeImageName(to.name), fromTag: from.tag, toTag: to.tag, updateType: updateType2 };
+    }
+  }
+  return largest;
+}
+function code(value) {
+  return `\`${value.replaceAll("`", "") || " "}\``;
+}
+var MAX_NOTES = 10;
+function limitNotes(notes) {
+  return notes.length > MAX_NOTES ? [...notes.slice(0, MAX_NOTES), `- Stale Dependabot metadata: ${notes.length - MAX_NOTES} more dependencies`] : notes;
+}
+function describeCorrections(corrections) {
+  return limitNotes(corrections.map(({ dependencyName, prevVersion, newVersion, metadataVersion, metadataUpdateType: metadataUpdateType2 }) => {
+    const claimed = metadataUpdateType2 ? ` as ${code(metadataUpdateType2)}` : "";
+    return `- Stale Dependabot metadata: ${code(dependencyName)} goes from ${code(prevVersion)} to ${code(newVersion)}; the metadata still reports ${code(metadataVersion)}${claimed}`;
+  }));
+}
+function describeUnlistedDependencies(names) {
+  return names.length > 0 ? [`- Inconsistent Dependabot metadata: the commit message describes updates its metadata does not list: ${names.slice(0, MAX_NOTES).map(code).join(", ")}`] : [];
+}
+function describeImageTagUpdate({ image, fromTag, toTag, updateType: updateType2 }) {
+  return `- Image tags: ${code(image)} goes from ${code(fromTag)} to ${code(toTag)}, a ${code(updateType2)} change`;
+}
+
 // src/lib/uv-lockfiles.ts
 var import_toml = __toESM(require_toml(), 1);
 import path5 from "node:path";
@@ -7358,6 +7519,9 @@ function writeOutputs(outputs2) {
     setOutput(name, value);
   }
 }
+function isAutoMergeableUpdateType(updateType2) {
+  return updateType2 === "version-update:semver-patch" || updateType2 === "version-update:semver-minor";
+}
 function hasApprovalPayload(entry) {
   return entry.payload !== null;
 }
@@ -7395,13 +7559,28 @@ var digestOnlyMode = parseDigestOnlyMode(process.env.DIGEST_ONLY_UPDATES);
 var digestOnlyExtraDays = parseDigestOnlyExtraDays(process.env.DIGEST_ONLY_EXTRA_DAYS);
 var allowedEcosystems = new Set(parseCsvList(process.env.ALLOWED_ECOSYSTEMS));
 var packageEcosystem = process.env.METADATA_PACKAGE_ECOSYSTEM ?? "";
-var updateType = process.env.METADATA_UPDATE_TYPE ?? "";
-var dependencyKey = buildDependencyKey(process.env.METADATA_UPDATED_DEPENDENCIES_JSON);
+var metadataUpdateType = process.env.METADATA_UPDATE_TYPE ?? "";
+var updatedDependenciesJson = process.env.METADATA_UPDATED_DEPENDENCIES_JSON;
+var github = new GitHubClient({ token });
+var reconciled = reconcileUpdates({
+  updatedDependenciesJson,
+  updateType: metadataUpdateType,
+  commitMessage: updatedDependenciesJson ? await github.getFirstCommitMessage(pullRequest.number) : null
+});
+var updateType = reconciled.updateType;
+var dependencyKey = buildDependencyKey(reconciled.dependencies);
+var approvalNotes = [
+  ...describeCorrections(reconciled.corrections),
+  ...describeUnlistedDependencies(reconciled.unlistedDependencies)
+];
 outputs["package-ecosystem"] = packageEcosystem;
 outputs["update-type"] = updateType;
 console.log(`Evaluating PR #${pullRequest.number}`);
 console.log(`  Ecosystem: ${packageEcosystem || "unknown"}`);
 console.log(`  Update type: ${updateType || "unknown"}`);
+for (const correction of reconciled.corrections) {
+  console.log(`  Stale metadata: ${correction.dependencyName} goes from ${correction.prevVersion || "unknown"} to ${correction.newVersion}; the metadata still reports ${correction.metadataVersion} (${correction.metadataUpdateType || "no update type"}).`);
+}
 var candidate = true;
 var reason = "eligible";
 var pipFileClassification = null;
@@ -7413,7 +7592,15 @@ if (!allowedEcosystems.has(packageEcosystem)) {
   reason = `unsupported-ecosystem:${packageEcosystem || "unknown"}`;
   console.log(`  Skipping: ${reason}`);
 }
-if (candidate && updateType !== "version-update:semver-patch" && updateType !== "version-update:semver-minor") {
+if (candidate && reconciled.unlistedDependencies.length > 0) {
+  candidate = false;
+  reason = "inconsistent-update-metadata";
+  console.log("  The commit message describes updates its metadata does not list:");
+  for (const name of reconciled.unlistedDependencies) {
+    console.log(`    - ${name}`);
+  }
+}
+if (candidate && !isAutoMergeableUpdateType(updateType)) {
   candidate = false;
   reason = `unsupported-update-type:${updateType || "unknown"}`;
   console.log(`  Skipping: ${reason}`);
@@ -7476,9 +7663,15 @@ if (candidate && (packageEcosystem === "docker" || packageEcosystem === "docker_
     trustedImages
   });
   let imageStatus = imageResult.status;
-  dependencyKey = buildDependencyKey(process.env.METADATA_UPDATED_DEPENDENCIES_JSON, imageDigestKeys(imageResult.changes));
+  dependencyKey = buildDependencyKey(reconciled.dependencies, imageDigestKeys(imageResult.changes));
   for (const change of imageResult.changes) {
     console.log(`  ${change.file}:${change.line}: ${formatImageReference(change.from)} -> ${formatImageReference(change.to)}`);
+  }
+  const tagUpdate = largestImageTagUpdate(imageResult.changes);
+  if (tagUpdate && moreSevereUpdateType(updateType, tagUpdate.updateType) !== updateType) {
+    console.log(`  Image tags: ${tagUpdate.image} goes from ${tagUpdate.fromTag} to ${tagUpdate.toTag}, a ${tagUpdate.updateType} change; the commit message says ${updateType}.`);
+    updateType = tagUpdate.updateType;
+    approvalNotes.push(describeImageTagUpdate(tagUpdate));
   }
   if (imageStatus === "digest-only-update" && digestOnlyMode !== "manual") {
     console.log("  Comparing digest-only updates with the content they replace...");
@@ -7542,6 +7735,10 @@ if (candidate && (packageEcosystem === "docker" || packageEcosystem === "docker_
     for (const image of imageResult.untrustedImages) {
       console.log(`    - ${image}`);
     }
+  } else if (!isAutoMergeableUpdateType(updateType)) {
+    candidate = false;
+    reason = `unsupported-update-type:${updateType}`;
+    console.log(`  Skipping: ${reason}`);
   } else if (verifiedRebuild) {
     console.log("  Digest-only updates verified as rebuilds; all changed image references are pinned and trusted.");
   } else {
@@ -7664,7 +7861,7 @@ if (candidate && packageEcosystem === "pip") {
   }
 }
 outputs.candidate = candidate ? "true" : "false";
-var github = new GitHubClient({ token });
+outputs["update-type"] = updateType;
 var existingComments = await github.listIssueComments(pullRequest.number);
 var existingApprovalComment = existingComments.filter((comment) => comment.user?.login === "github-actions[bot]").map((comment) => ({ comment, payload: parseApprovalComment(comment.body) })).filter(hasApprovalPayload).sort((left, right) => Date.parse(right.comment.updated_at) - Date.parse(left.comment.updated_at))[0];
 var checkedAt = resolveApprovalCheckedAt({
@@ -7713,6 +7910,7 @@ var approvalCommentBody = buildApprovalComment({
   checkedAt,
   cooldownDays,
   rebuildDays,
+  notes: approvalNotes,
   details: approvalDetails
 });
 if (existingApprovalComment) {

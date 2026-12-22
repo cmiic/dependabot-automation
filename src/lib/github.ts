@@ -44,6 +44,10 @@ export function hasCurrentApproval (reviews: PullRequestReview[], login: string,
   return latest?.state === 'APPROVED' && latest.commit_id === sha
 }
 
+interface PullRequestCommit {
+  commit?: { message?: unknown } | null
+}
+
 export interface IssueComment {
   id: number
   body: string
@@ -291,6 +295,19 @@ export class GitHubClient {
 
   async getPullRequest (number: number): Promise<PullRequest> {
     return this.request<PullRequest>('GET', `/repos/${this.owner}/${this.repo}/pulls/${number}`)
+  }
+
+  // The message of the pull request's first commit: the one Dependabot wrote,
+  // and the one dependabot/fetch-metadata reads its metadata from. Null when
+  // the pull request has no commits to list.
+  async getFirstCommitMessage (number: number): Promise<string | null> {
+    const commits = await this.request<PullRequestCommit[]>(
+      'GET',
+      `/repos/${this.owner}/${this.repo}/pulls/${number}/commits?per_page=1`
+    )
+    const message = commits[0]?.commit?.message
+
+    return typeof message === 'string' ? message : null
   }
 
   async listIssueComments (issueNumber: number): Promise<IssueComment[]> {
