@@ -9,7 +9,7 @@ Responsibilities are split so the PR action owns the semver/lockfile/file-surfac
 
 ## Policy
 
-By default the PR action:
+By default the PR action does the following. [Rejection reasons](#rejection-reasons) lists what each rejection means and what to do about it.
 
 - only acts on `dependabot[bot]` pull requests
 - allows `github_actions`, `npm_and_yarn`, `devcontainers`, `docker`, `docker_compose`, `uv`, and `pip`
@@ -18,6 +18,7 @@ By default the PR action:
 - on `docker` and `docker_compose` also reads the step between the tags in the diff, where both are version numbers, and uses the larger update type: a tag bump the commit message calls a `patch` is rejected with reason `unsupported-update-type:version-update:semver-major` when the tags say otherwise
 - requires Dependabot commit verification unless you explicitly opt out
 - rejects pull requests that modify files outside the expected dependency-update surface for the detected ecosystem
+- auto-merges `github_actions` updates only for actions whose owner is listed in `trusted-action-owners`, by default `actions`, `github` and `dependabot`
 - checks changed `package-lock.json` and `npm-shrinkwrap.json` files for newly introduced dependencies on `npm_and_yarn`
 - fails closed on `npm_and_yarn` pull requests that modify unsupported lockfiles such as `yarn.lock` or `pnpm-lock.yaml`
 - requires at least one changed supported npm lockfile for `npm_and_yarn`; missing, deleted, new, or unreadable supported lockfiles are manual review
@@ -41,6 +42,7 @@ The cron action:
 - scans open Dependabot PRs directly
 - verifies the latest bot-authored approval comment is `approved` for the current PR head SHA
 - waits for the same quarantine period based on that approval comment timestamp, plus any cooldown days the approval comment records, and skips a PR whose recorded cooldown days it cannot read
+- skips a PR that a login in `veto-operators` holds with a marked request-changes review, and disables auto-merge on it; a held PR does not hold up the queue
 - walks candidates in approval-age order (oldest-approved first) and advances at most one candidate per run: optionally submit a formal approval, then direct merge (`clean`) or enable auto-merge (`blocked`/`unstable`)
 - with `approve-pull-requests: "true"`, submits a formal review only after quarantine and any fallback cooldown, including for eligible PRs already waiting with auto-merge enabled; an existing approval by the token identity for the current SHA avoids a duplicate review
 - refreshes the PR and approval signal before acting; direct merge requests include the validated head SHA, and a detected change of head or approval eligibility disables existing auto-merge until re-validation
@@ -190,6 +192,21 @@ jobs:
           quarantine-days: "1"
 ```
 
+### Allow auto-merge
+
+Enable **Settings > General > Pull Requests > Allow auto-merge** in the repository. The cron merges a `clean` PR directly, but for a `blocked` or `unstable` one it enables GitHub's auto-merge, which GitHub refuses while this setting is off.
+
+A refusal is easy to miss: the log says `Failed: GraphQL request failed`, `failed-count` goes up, and the workflow run still succeeds. The PR also holds the queue, so younger candidates wait on every run for as long as it stays `blocked` or `unstable`.
+
+### Workflows that run on `push`
+
+A merge made with the default `GITHUB_TOKEN` does not start workflows that listen for `push`. GitHub leaves out events caused by that token to prevent recursive runs. A deployment, release or scan that runs on `push` to `main` is therefore skipped for every PR the cron merges, without an error. See [GitHub's documentation](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow).
+
+If you depend on such a workflow, do one of these:
+
+- Run it on a `schedule` as well, so it picks up what was merged since its last run.
+- Give the `cron` action a GitHub App installation token or a personal access token as `github-token`. Events caused by those do start workflows. Keep `GITHUB_TOKEN` on the `merge` action, because cron accepts only approval comments from `github-actions[bot]`.
+
 ### Approval comment trust
 
 Cron trusts approval comments authored by `github-actions[bot]`. Every workflow in your repository that comments with the default `GITHUB_TOKEN` posts under that same identity, so the author check does not single out the `merge` action.
@@ -279,6 +296,11 @@ Shared inputs:
 - `fallback-cooldown-days`: default `3`
   Days added before the quarantine when the PR body carries Dependabot's warning that its cooldown could not be applied because no publication date was available from the registry. The release can be brand new when such a PR opens, so the wait is counted from the first evaluation of the dependency versions: first these days, then `quarantine-days`. Set it to the cooldown in your `dependabot.yml`; the default matches Dependabot's default cooldown. The approval comment records the days, and `cron` reads them from there, so it needs no input of its own.
 - `allowed-ecosystems`: default `github_actions,npm_and_yarn,devcontainers,docker,docker_compose,uv,pip`
+  Comma-separated ecosystems that may auto-merge, by the names `dependabot/fetch-metadata` reports. Some differ from the ones in `dependabot.yml`: write `github_actions`, `npm_and_yarn` and `docker_compose`, not `github-actions`, `npm` and `docker-compose`. A name in the wrong form matches nothing, and the pull requests it was meant for are rejected with reason `unsupported-ecosystem:<name>`, which shows the right one.
+  Use this input to shorten the list. It cannot extend it: the action has file checks for these seven ecosystems only, and rejects an update of any other, such as `cargo`, with reason `unexpected-file-modifications` even when it is listed.
+- `trusted-action-owners`: default `actions,github,dependabot`
+  Comma-separated GitHub users and organizations whose actions may auto-merge on `github_actions`. The owner is the part of the action's name before the first `/`, so `docker` covers `docker/login-action` and `docker/build-push-action`. A pull request that updates an action of any other owner is rejected with reason `untrusted-action-owner`; in a grouped pull request, one such action rejects the whole group. `*` trusts all owners.
+  The value replaces the default rather than adding to it, so repeat the default owners you want to keep: `actions,github,dependabot,docker`. Owners are compared exactly, including upper and lower case: write `SonarSource`, not `sonarsource`.
 - `trusted-images`: default empty
   Comma-separated image repositories whose `docker` and `docker_compose` updates may auto-merge. An entry is a repository such as `docker.io/library/debian`, or a prefix such as `ghcr.io/my-org/*` that covers every repository below it; `*` trusts all images. Names are compared the way Docker reads them, so `debian`, `docker.io/debian` and `index.docker.io/library/debian` are the same repository. An entry with a tag, a digest or a `*` anywhere else rejects every image update with reason `invalid-trusted-images`.
   Behaviour change: before this input existed, `docker` updates auto-merged on file names alone. With the empty default, no image update auto-merges until you list the repositories you trust; a wrapper that follows the moving `v2` tag picks this up with the release that introduces it. Leave out images you want to review by hand, for example ones whose upstream build pipes a downloaded script into a shell.
@@ -293,6 +315,7 @@ Shared inputs:
 `cron`-only inputs:
 
 - `merge-method`: default `squash`
+  `merge`, `squash` or `rebase`. Any other value fails the run. The repository and its rulesets have to allow the method.
 - `approve-pull-requests`: default `false`
   Submit a formal approving review for the selected eligible PR after quarantine. Requires the Actions approval setting described above. Accepts `"true"` or `"false"`; leaving it disabled preserves the existing merge behavior without submitting reviews.
 - `veto-operators`: default empty
@@ -308,7 +331,7 @@ Shared inputs:
 - `candidate`
 - `quarantine-passed`
 - `automerge-enabled`
-- `reason`
+- `reason` (for a rejected pull request one of the [rejection reasons](#rejection-reasons); for an approved one `waiting-for-quarantine`, `approved-awaiting-cron` or `auto-merge-already-enabled`; `not-pull-request` or `not-dependabot` when there was nothing to evaluate)
 - `package-ecosystem`
 - `update-type` (the update type the evaluation used: the one `dependabot/fetch-metadata` reports, raised where the commit message's own description or the image tags in the diff show a larger step)
 - `age-days`
@@ -323,7 +346,33 @@ Shared inputs:
 - `merged-count` (includes a merge observed immediately after submitting approval)
 - `automerge-enabled-count`
 - `already-enabled-count`
-- `failed-count`
+- `failed-count` (pull requests that hit an unexpected error; the workflow run succeeds all the same, so check this output if you want to be alerted)
+
+## Rejection reasons
+
+The evaluation comment on the pull request names the reason, and the log of the `merge` run lists the files, dependencies or images behind it. The checks stop at the first failure, so a pull request can have further problems the comment does not mention.
+
+After a rejection the automation does not merge the pull request or enable auto-merge on it, but auto-merge that was enabled before the rejection stays on, and with it GitHub still merges the pull request once its requirements are met. To prevent that, disable auto-merge on the pull request by hand. You can always review a rejected pull request and merge it yourself. Where the table names an input instead, change it on the default branch and then comment `@dependabot rebase` on the pull request: re-running the old workflow run would use the old workflow file.
+
+| Reason | Ecosystems | What happened | What to do |
+| --- | --- | --- | --- |
+| `unsupported-ecosystem:<name>` | all | The ecosystem is not in `allowed-ecosystems`. | Review by hand, or add it if it is one of the seven supported ones. |
+| `inconsistent-update-metadata` | all | The commit message describes updates its metadata does not list. | Review by hand. |
+| `unsupported-update-type:<type>` | all | The update is not a `patch` or `minor`. `unknown` means that no step could be worked out, for example for a new digest behind a floating tag. | Review by hand. For images, pin a full version tag. |
+| `unexpected-file-modifications` | all | The pull request changes files that an update in this ecosystem should not touch. | Find out where the extra change comes from before you merge. |
+| `untrusted-action-owner` | `github_actions` | An updated action belongs to an owner that is not in `trusted-action-owners`. | Review by hand, or add the owner if you trust all of its actions. |
+| `missing-action-dependency-names` | `github_actions` | Dependabot's metadata names no action, so the owner cannot be checked. | Review by hand. |
+| `untrusted-image` | `docker`, `docker_compose` | An updated image is not in `trusted-images`. | Review by hand, or add the repository. |
+| `invalid-trusted-images` | `docker`, `docker_compose` | An entry in `trusted-images` has a tag, a digest or a misplaced `*`. This rejects every image update. | Correct the entry. |
+| `unpinned-image` | `docker`, `docker_compose` | A changed image reference has no digest. | Pin it as `image:tag@sha256:…`; Dependabot then keeps the digest up to date. |
+| `digest-only-update` | `docker`, `docker_compose` | The tag is the same and only the digest changed. | Review by hand, or see [Digest-only image updates](#digest-only-image-updates). |
+| `unexpected-image-change` | `docker`, `docker_compose` | A changed line differs in more than the tag and digest of an image. | Find out where the extra change comes from before you merge. |
+| `no-image-changes` | `docker`, `docker_compose` | No image reference changed. | Review by hand. |
+| `new-dependencies` | `npm_and_yarn`, `uv`, `pip` | The update brings in packages that were not there before. | Review the new packages, then merge by hand. |
+| `no-lockfiles` | `npm_and_yarn`, `uv` | No supported lockfile changed. | Review by hand. Commit a lockfile if the project has none. |
+| `unsupported-lockfile` | `npm_and_yarn` | The pull request changes a `yarn.lock` or `pnpm-lock.yaml`, which the action cannot compare. | Review by hand. |
+| `lockfile-check-failed` | `npm_and_yarn` | A lockfile is new, deleted or unreadable. | Read the error in the log, then review by hand. |
+| `dependency-file-check-failed` | `docker`, `docker_compose`, `uv`, `pip` | A changed file is new, deleted or unreadable. For `pip` also when a dependency was removed or a requirement changed in a way the action cannot compare. | Read the error in the log, then review by hand. |
 
 ## Notes
 
@@ -332,7 +381,7 @@ Shared inputs:
 - Wrapper workflows own triggers and permissions; this repository owns the evaluation and merge behavior.
 - Upgrade `merge` and `cron` together. The cron reads the days the merge action records in the approval comment, for a missed cooldown and for a digest-only update; a cron before `v2.3.0` ignores them and would merge after the quarantine alone.
 - The key that carries a quarantine across a rebase includes image digests since the release that introduced `digest-only-updates`. An image pull request approved by an earlier release starts its quarantine again at its next rebase; a re-run on the same commit keeps it.
-- The key also follows the release a pull request contains now, since the release that checks Dependabot's metadata against the commit message. A pull request whose metadata is stale starts its quarantine again the first time that release evaluates it, on its next rebase or on a re-run for the same commit; one whose metadata agrees with its description keeps its key and its quarantine. An image pull request keeps its quarantine as well where the approval already names the same digests, since that quarantine started when those digests arrived. The cron does not evaluate anything: an approval an earlier release wrote for the current commit stands until the `merge` action runs again, so after upgrading, re-run it on open pull requests that Dependabot has moved to a newer release.
+- The key also follows the release a pull request contains now, since the release that checks Dependabot's metadata against the commit message. A pull request whose metadata is stale starts its quarantine again the first time that release evaluates it, on its next rebase or on a re-run for the same commit; one whose metadata agrees with its description keeps its key and its quarantine. An image pull request keeps its quarantine as well where the approval already names the same digests, since that quarantine started when those digests arrived. The cron does not evaluate anything: an approval an earlier release wrote for the current commit stands until the `merge` action runs again. After upgrading, have it evaluate the open pull requests that Dependabot has moved to a newer release. Where the wrapper pins the action to a SHA, comment `@dependabot rebase` on them: a re-run of an earlier workflow run uses the old workflow file, and with it the old pin. Where the wrapper follows a moving tag such as `v2`, a re-run is enough.
 - The action runtime is shipped as committed ESM bundles under `dist/`; consuming repositories do not need to provide `package.json` or `package-lock.json` for this action to bootstrap.
 - On GitHub.com, pull request comment reads and writes used by this action work with the `pull-requests` permission, so separate `issues:*` scopes are not required for these wrapper workflows. The same permission covers reading the pull request's first commit, which the `merge` action does to check Dependabot's metadata.
 - On GitHub.com, the `merge` wrapper needs `contents: read` to inspect the checked-out PR head and fetch the base SHA for policy checks.
@@ -344,3 +393,9 @@ Shared inputs:
 
 - After changing files under `src/` or runtime dependencies in `package.json`, run `npm run lint`, `npm run typecheck`, `npm test`, and `npm run build`, then commit the updated files under `dist/`.
 - CI runs `npm run check:dist` to ensure the committed bundles match the current source tree.
+
+## Contributing, security and license
+
+- [CONTRIBUTING.md](CONTRIBUTING.md) describes the development setup and how to propose a change.
+- Report a vulnerability privately, as described in [SECURITY.md](SECURITY.md), not in a public issue.
+- The project is available under the [MIT License](LICENSE).
