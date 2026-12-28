@@ -352,7 +352,7 @@ Shared inputs:
 
 The evaluation comment on the pull request names the reason, and the log of the `merge` run lists the files, dependencies or images behind it. The checks stop at the first failure, so a pull request can have further problems the comment does not mention.
 
-After a rejection the automation does not merge the pull request or enable auto-merge on it, but auto-merge that is already enabled stays on. If the pull request shows it as enabled, disable it by hand; otherwise GitHub merges once the requirements are met. You can always review a rejected pull request and merge it yourself. Where the table names an input instead, change it on the default branch and then comment `@dependabot rebase` on the pull request: re-running the old workflow run would use the old workflow file.
+After a rejection the automation does not merge the pull request or enable auto-merge on it, but auto-merge that was enabled before the rejection stays on, and with it GitHub still merges the pull request once its requirements are met. To prevent that, disable auto-merge on the pull request by hand. You can always review a rejected pull request and merge it yourself. Where the table names an input instead, change it on the default branch and then comment `@dependabot rebase` on the pull request: re-running the old workflow run would use the old workflow file.
 
 | Reason | Ecosystems | What happened | What to do |
 | --- | --- | --- | --- |
